@@ -60,7 +60,9 @@ export function Sender() {
   const [qr, setQr] = useState<{ link: string; svg: string } | null>(null);
   const [snapshot, setSnapshot] = useState<SendSnapshot>(emptySnapshot);
   const [notice, setNotice] = useState("");
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<boolean | null>(false);
+  const [qrOpen, setQrOpen] = useState(false);
+  const linkRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const sessionRef = useRef<SendSession | null>(null);
   const canShare = useCanShare();
@@ -103,6 +105,7 @@ export function Sender() {
     setLink(newLink);
     setNotice("");
     setCopied(false);
+    setQrOpen(false);
     setSnapshot(emptySnapshot);
     sessionRef.current = startSending(newSource, roomId, linkKey.key, setSnapshot);
     QRCode.toString(newLink, {
@@ -147,7 +150,8 @@ export function Sender() {
       await navigator.clipboard.writeText(link);
       setCopied(true);
     } catch {
-      setCopied(false);
+      setCopied(null);
+      linkRef.current?.focus();
     }
   }
 
@@ -173,7 +177,7 @@ export function Sender() {
           </span>
           <span className="pointer-coarse:hidden">
             <input id="folder" type="file" className="peer sr-only" onChange={choose} {...folderInputProps} />
-            <label htmlFor="folder" className={`inline-block underline underline-offset-4 ${focusFromInput}`}>
+            <label htmlFor="folder" className={`inline-block py-1 underline underline-offset-4 ${focusFromInput}`}>
               or a folder
             </label>
           </span>
@@ -204,7 +208,7 @@ export function Sender() {
           </label>
           <span className="self-center pointer-coarse:hidden">
             <input id="folder" type="file" className="peer sr-only" onChange={choose} {...folderInputProps} />
-            <label htmlFor="folder" className={`inline-block text-sm underline underline-offset-4 ${focusFromInput}`}>
+            <label htmlFor="folder" className={`inline-block py-1 text-sm underline underline-offset-4 ${focusFromInput}`}>
               Choose a folder instead
             </label>
           </span>
@@ -227,6 +231,7 @@ export function Sender() {
 
           <div className="flex flex-col gap-2">
             <input
+              ref={linkRef}
               readOnly
               value={link}
               aria-label="Share link"
@@ -237,6 +242,14 @@ export function Sender() {
               <button type="button" onClick={copy} className={buttonClass}>
                 {copied ? "Copied" : "Copy link"}
               </button>
+              <button
+                type="button"
+                onClick={() => setQrOpen(!qrOpen)}
+                aria-expanded={qrOpen}
+                className={`hidden pointer-coarse:inline-block ${buttonClass}`}
+              >
+                {qrOpen ? "Hide QR code" : "Show QR code"}
+              </button>
               {canShare && (
                 <button type="button" onClick={share} className={buttonClass}>
                   Share
@@ -245,15 +258,24 @@ export function Sender() {
             </div>
           </div>
 
+          {copied === null && (
+            <p role="alert" className="text-sm text-amber-700 dark:text-amber-400">
+              Couldn&apos;t copy. The link is selected above, so copy it yourself.
+            </p>
+          )}
+
           {qr?.link === link && (
-            <div className="flex flex-col items-start gap-2">
+            <div className={`flex-col items-start gap-2 ${qrOpen ? "flex" : "flex pointer-coarse:hidden"}`}>
               <div
                 role="img"
                 aria-label="QR code for the share link"
                 className="size-44 rounded-lg bg-white p-3 [&>svg]:size-full"
                 dangerouslySetInnerHTML={{ __html: qr.svg }}
               />
-              <p className="text-sm text-zinc-600 dark:text-zinc-400">Scan to open on a phone.</p>
+              <p className="text-sm text-zinc-600 dark:text-zinc-400">
+                <span className="pointer-coarse:hidden">Scan to open on a phone.</span>
+                <span className="hidden pointer-coarse:inline">Let them scan this with their phone&apos;s camera.</span>
+              </p>
             </div>
           )}
 
@@ -387,11 +409,11 @@ function PasswordSetting({
       <div className="flex flex-col gap-2">
         <p role="status">Password on. People need it as well as the link.</p>
         <div className="flex flex-wrap gap-2">
-          <button type="button" onClick={() => setEditing(true)} className={buttonClass}>
-            Change password
+          <button type="button" onClick={() => setEditing(true)} aria-label="Change password" className={buttonClass}>
+            Change
           </button>
-          <button type="button" onClick={() => onChange(null)} className={buttonClass}>
-            Remove password
+          <button type="button" onClick={() => onChange(null)} aria-label="Remove password" className={buttonClass}>
+            Remove
           </button>
         </div>
         {wrong}

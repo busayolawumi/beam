@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { type FormEvent, use, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { isLinkKey, parseLinkKey } from "@/lib/auth";
 import { LARGE_FILE_BYTES, percentOf, ROOM_ID_PATTERN } from "@/lib/files";
@@ -173,14 +174,23 @@ function ReceiveState({
             </p>
           )}
           <Fingerprint hash={status.hash} />
+          <SendYourOwn />
         </>
       );
     case "expired":
       return (
-        <p role="status">This link has expired. Links only work while the sender keeps their Beam tab open.</p>
+        <>
+          <p role="status">This link has expired. Links only work while the sender keeps their Beam tab open.</p>
+          <SendYourOwn />
+        </>
       );
     case "sender-left":
-      return <p role="status">The sender closed their tab, so this link no longer works.</p>;
+      return (
+        <>
+          <p role="status">The sender closed their tab, so this link no longer works.</p>
+          <SendYourOwn />
+        </>
+      );
     case "locked":
       return (
         <p role="alert">
@@ -199,6 +209,16 @@ function ReceiveState({
         </>
       );
   }
+}
+
+function SendYourOwn() {
+  return (
+    <p className={mutedClass}>
+      <Link href="/" className="underline underline-offset-4">
+        Send your own files with Beam
+      </Link>
+    </p>
+  );
 }
 
 function PasswordForm({

@@ -56,6 +56,9 @@ const nextConfig: NextConfig = {
     ];
   },
   partialPrefetching: true,
+  async rewrites() {
+    return [{ source: "/favicon.ico", destination: "/favicon-32.png" }];
+  },
   turbopack: {
     rules: {
       "*.css": {
