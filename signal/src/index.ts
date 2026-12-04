@@ -1,27 +1,231 @@
 import { DurableObject } from "cloudflare:workers";
 
 const ROOM_PATH = /^\/rooms\/([A-Za-z0-9_-]{22,64})$/;
+const TOKEN_PATTERN = /^[A-Za-z0-9_-]{22,64}$/;
+const MAX_MESSAGE_LENGTH = 16 * 1024;
+const MAX_RECEIVERS = 5;
+const MESSAGE_LIMITS = { sender: 2000, receiver: 300 } as const;
+const SENDER_GRACE_MS = 60_000;
+const TURN_TTL_SECONDS = 12 * 60 * 60;
+const TURN_MIN_REMAINING_MS = 10 * 60 * 60 * 1000;
+const RELAYED_TYPES = new Set(["description", "candidate"]);
+
+const CLOSE = {
+  replaced: [4000, "Replaced by a newer connection"],
+  expired: [4404, "Room not found"],
+  senderTaken: [4409, "Room already has a sender"],
+  senderLeft: [4410, "Sender left"],
+  tooManyMessages: [4413, "Too many messages"],
+  rateLimited: [4429, "Too many requests"],
+  full: [4503, "Room is full"],
+} as const;
+
+type Role = "sender" | "receiver";
+type SocketInfo = { role: Role; id: string; messages: number };
+type IceServer = { urls: string | string[]; username?: string; credential?: string };
+type CloseReason = (typeof CLOSE)[keyof typeof CLOSE];
+
+function isRole(value: string | null): value is Role {
+  return value === "sender" || value === "receiver";
+}
+
+function isIceServer(value: unknown): value is IceServer {
+  if (typeof value !== "object" || value === null) return false;
+  const { urls } = value as { urls?: unknown };
+  return typeof urls === "string" || (Array.isArray(urls) && urls.every((url) => typeof url === "string"));
+}
+
+async function sha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function rejectSocket([code, reason]: CloseReason): Response {
+  const { 0: client, 1: server } = new WebSocketPair();
+  server.accept();
+  server.close(code, reason);
+  return new Response(null, { status: 101, webSocket: client });
+}
+
+function isAllowedOrigin(origin: string | null, allowed: string): boolean {
+  if (!origin) return false;
+  return allowed.split(",").some((entry) => {
+    const pattern = entry
+      .trim()
+      .split("*")
+      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+      .join("[a-z0-9-]+");
+    return pattern !== "" && new RegExp(`^${pattern}$`).test(origin);
+  });
+}
 
 export class Room extends DurableObject<Env> {
+  private turn: { servers: IceServer[]; expires: number } | null = null;
+  private turnRequest: Promise<IceServer[]> | null = null;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
 
-  async fetch(): Promise<Response> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const role = url.searchParams.get("role");
+    if (!isRole(role)) return new Response("Unknown role", { status: 400 });
+
+    const senderKey = await this.ctx.storage.get<string>("senderKey");
+
+    if (role === "sender") {
+      const token = url.searchParams.get("token") ?? "";
+      if (!TOKEN_PATTERN.test(token)) return new Response("Missing token", { status: 400 });
+      const key = await sha256(token);
+      if (senderKey && senderKey !== key) return rejectSocket(CLOSE.senderTaken);
+      if (!senderKey) await this.ctx.storage.put("senderKey", key);
+      for (const previous of this.sockets("sender")) previous.close(...CLOSE.replaced);
+    } else {
+      if (!senderKey) return rejectSocket(CLOSE.expired);
+      if (this.sockets("receiver").length >= MAX_RECEIVERS) return rejectSocket(CLOSE.full);
+    }
+
+    const id = role === "sender" ? "sender" : crypto.randomUUID();
     const { 0: client, 1: server } = new WebSocketPair();
-    this.ctx.acceptWebSocket(server);
+    this.ctx.acceptWebSocket(server, [role]);
+    server.serializeAttachment({ role, id, messages: 0 } satisfies SocketInfo);
+    this.ctx.waitUntil(this.welcome(server, role, id));
+
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    const info = this.info(ws);
+    if (!info) return;
+    if (info.messages >= MESSAGE_LIMITS[info.role]) {
+      ws.close(...CLOSE.tooManyMessages);
+      return;
+    }
+    info.messages++;
+    ws.serializeAttachment(info);
+
+    if (typeof message !== "string" || message.length > MAX_MESSAGE_LENGTH) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(message);
+    } catch {
+      return;
+    }
+    if (typeof parsed?.type !== "string" || !RELAYED_TYPES.has(parsed.type)) return;
+
+    if (info.role === "sender") {
+      const target = this.sockets("receiver").find((socket) => this.info(socket)?.id === parsed.to);
+      target?.send(JSON.stringify({ ...parsed, from: "sender" }));
+    } else {
+      const relayed = JSON.stringify({ ...parsed, to: undefined, from: info.id });
+      for (const sender of this.sockets("sender")) sender.send(relayed);
+    }
+  }
+
+  async webSocketClose(ws: WebSocket) {
+    const info = this.info(ws);
+    if (!info) return;
+
+    if (info.role === "receiver") {
+      this.broadcast("sender", { type: "peer-left", peer: info.id });
+      return;
+    }
+    if (this.sockets("sender").some((socket) => socket !== ws)) return;
+    this.broadcast("receiver", { type: "sender-offline" });
+    await this.ctx.storage.setAlarm(Date.now() + SENDER_GRACE_MS);
+  }
+
+  async alarm() {
+    if (this.sockets("sender").length > 0) return;
+    for (const receiver of this.sockets("receiver")) receiver.close(...CLOSE.senderLeft);
+    await this.ctx.storage.deleteAll();
+  }
+
+  private async welcome(ws: WebSocket, role: Role, id: string) {
+    const iceServers = await this.iceServers();
+    if (ws.readyState !== WebSocket.OPEN) return;
+
+    if (role === "sender") {
+      const receivers = this.sockets("receiver").map((socket) => this.info(socket)?.id);
+      ws.send(JSON.stringify({ type: "welcome", iceServers, receivers }));
+      this.broadcast("receiver", { type: "sender-online" });
+    } else {
+      const senderOnline = this.sockets("sender").length > 0;
+      ws.send(JSON.stringify({ type: "welcome", id, iceServers, senderOnline }));
+      this.broadcast("sender", { type: "peer-joined", peer: id });
+    }
+  }
+
+  private iceServers(): Promise<IceServer[]> {
+    if (this.turn && this.turn.expires - Date.now() > TURN_MIN_REMAINING_MS) {
+      return Promise.resolve(this.turn.servers);
+    }
+    this.turnRequest ??= this.fetchTurn().finally(() => {
+      this.turnRequest = null;
+    });
+    return this.turnRequest;
+  }
+
+  private async fetchTurn(): Promise<IceServer[]> {
+    const { TURN_KEY_ID, TURN_KEY_API_TOKEN } = this.env;
+    if (!TURN_KEY_ID || !TURN_KEY_API_TOKEN) return [];
+    try {
+      const response = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${TURN_KEY_ID}/credentials/generate-ice-servers`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${TURN_KEY_API_TOKEN}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
+        },
+      );
+      if (!response.ok) return [];
+      const data = await response.json<{ iceServers?: unknown }>();
+      const servers = Array.isArray(data.iceServers) ? data.iceServers.filter(isIceServer) : [];
+      this.turn = { servers, expires: Date.now() + TURN_TTL_SECONDS * 1000 };
+      return servers;
+    } catch {
+      return [];
+    }
+  }
+
+  private broadcast(role: Role, message: object) {
+    const text = JSON.stringify(message);
+    for (const socket of this.sockets(role)) socket.send(text);
+  }
+
+  private info(ws: WebSocket): SocketInfo | null {
+    const info = ws.deserializeAttachment() as SocketInfo | null;
+    return info && isRole(info.role) ? info : null;
+  }
+
+  private sockets(role: Role): WebSocket[] {
+    return this.ctx.getWebSockets(role).filter((socket) => socket.readyState === WebSocket.OPEN);
   }
 }
 
 export default {
   async fetch(request, env): Promise<Response> {
-    const roomId = new URL(request.url).pathname.match(ROOM_PATH)?.[1];
+    const url = new URL(request.url);
+    const roomId = url.pathname.match(ROOM_PATH)?.[1];
     if (!roomId) return new Response("Not found", { status: 404 });
     if (request.headers.get("Upgrade") !== "websocket") {
       return new Response("Expected a WebSocket upgrade", { status: 426 });
     }
+    if (!isAllowedOrigin(request.headers.get("Origin"), env.ALLOWED_ORIGINS)) {
+      return new Response("Forbidden", { status: 403 });
+    }
+
+    const role = url.searchParams.get("role");
+    const limiter = role === "sender" ? env.CREATE_LIMITER : env.JOIN_LIMITER;
+    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+    const { success } = await limiter.limit({ key: ip });
+    if (!success) return rejectSocket(CLOSE.rateLimited);
+
     return env.ROOMS.getByName(roomId).fetch(request);
   },
 } satisfies ExportedHandler<Env>;
