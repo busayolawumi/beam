@@ -1,6 +1,7 @@
 "use client";
 
-import { use, useEffect, useRef, useState } from "react";
+import { type FormEvent, use, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { isLinkKey, parseLinkKey } from "@/lib/auth";
 import { LARGE_FILE_BYTES, percentOf, ROOM_ID_PATTERN } from "@/lib/files";
 import { type ReceiveSession, type ReceiveSnapshot, startReceiving } from "@/lib/receive";
 import { Fingerprint } from "./fingerprint";
@@ -16,24 +17,43 @@ const secondaryClass =
 
 const mutedClass = "text-sm text-zinc-600 dark:text-zinc-400";
 
+const fieldClass =
+  "min-w-0 flex-1 rounded-lg border border-zinc-300 bg-transparent px-3 py-2 text-base dark:border-zinc-700";
+
+function subscribeToHash(callback: () => void) {
+  window.addEventListener("hashchange", callback);
+  return () => window.removeEventListener("hashchange", callback);
+}
+
+function useFragment() {
+  return useSyncExternalStore(
+    subscribeToHash,
+    () => location.hash.slice(1),
+    () => null,
+  );
+}
+
 const initialSnapshot: ReceiveSnapshot = { status: { state: "connecting" }, route: null, unstable: false };
 
 export function Receiver({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const valid = ROOM_ID_PATTERN.test(id);
+  const fragment = useFragment();
+  const complete = fragment === null || isLinkKey(fragment);
   const [attempt, setAttempt] = useState(0);
   const [snapshot, setSnapshot] = useState<ReceiveSnapshot>(initialSnapshot);
   const sessionRef = useRef<ReceiveSession | null>(null);
 
   useEffect(() => {
-    if (!valid) return;
-    const session = startReceiving(id, setSnapshot);
+    const key = valid && fragment !== null ? parseLinkKey(fragment) : null;
+    if (!key) return;
+    const session = startReceiving(id, key, setSnapshot);
     sessionRef.current = session;
     return () => {
       session.stop();
       sessionRef.current = null;
     };
-  }, [id, valid, attempt]);
+  }, [id, valid, fragment, attempt]);
 
   const { status } = snapshot;
   useTransferGuard(
@@ -51,14 +71,19 @@ export function Receiver({ params }: { params: Promise<{ id: string }> }) {
     <div className="flex flex-col gap-4">
       <OfflineBanner />
       <section className="flex flex-col gap-5 rounded-xl border border-zinc-200 p-4 sm:p-5 dark:border-zinc-800">
-        {valid ? (
+        {!valid ? (
+          <p role="alert">This link isn&apos;t valid. Check that it was copied in full.</p>
+        ) : !complete ? (
+          <p role="alert">
+            This link is incomplete. Check that it was copied in full, including the part after the #.
+          </p>
+        ) : (
           <ReceiveState
             snapshot={snapshot}
             onDownload={() => sessionRef.current?.download()}
+            onPassword={(password) => sessionRef.current?.submitPassword(password)}
             onRetry={retry}
           />
-        ) : (
-          <p role="alert">This link isn&apos;t valid. Check that it was copied in full.</p>
         )}
       </section>
     </div>
@@ -68,10 +93,12 @@ export function Receiver({ params }: { params: Promise<{ id: string }> }) {
 function ReceiveState({
   snapshot,
   onDownload,
+  onPassword,
   onRetry,
 }: {
   snapshot: ReceiveSnapshot;
   onDownload: () => void;
+  onPassword: (password: string) => void;
   onRetry: () => void;
 }) {
   const { status, route, unstable } = snapshot;
@@ -86,6 +113,8 @@ function ReceiveState({
           don&apos;t return within a minute.
         </p>
       );
+    case "password":
+      return <PasswordForm error={status.error} checking={status.checking} onSubmit={onPassword} />;
     case "ready":
       return (
         <>
@@ -152,6 +181,12 @@ function ReceiveState({
       );
     case "sender-left":
       return <p role="status">The sender closed their tab, so this link no longer works.</p>;
+    case "locked":
+      return (
+        <p role="alert">
+          Too many wrong passwords were tried, so this link is locked. Ask the sender for a new link.
+        </p>
+      );
     case "error":
       return (
         <>
@@ -164,4 +199,59 @@ function ReceiveState({
         </>
       );
   }
+}
+
+function PasswordForm({
+  error,
+  checking,
+  onSubmit,
+}: {
+  error: string | null;
+  checking: boolean;
+  onSubmit: (password: string) => void;
+}) {
+  const [password, setPassword] = useState("");
+  const [shown, setShown] = useState(false);
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (password) onSubmit(password);
+  }
+
+  return (
+    <form onSubmit={submit} className="flex flex-col gap-3">
+      <div>
+        <p className="font-medium">This share needs a password</p>
+        <p className={mutedClass}>Ask the sender for it. It isn&apos;t part of the link.</p>
+      </div>
+      <label htmlFor="password" className="text-sm font-medium">
+        Password
+      </label>
+      <div className="flex gap-2">
+        <input
+          id="password"
+          type={shown ? "text" : "password"}
+          autoComplete="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          value={password}
+          onChange={(event) => setPassword(event.target.value)}
+          aria-invalid={error !== null}
+          aria-describedby={error ? "password-error" : undefined}
+          className={fieldClass}
+        />
+        <button type="button" onClick={() => setShown(!shown)} aria-pressed={shown} className={secondaryClass}>
+          {shown ? "Hide" : "Show"}
+        </button>
+      </div>
+      {error && (
+        <p id="password-error" role="alert" className="text-sm text-red-600 dark:text-red-400">
+          {error}
+        </p>
+      )}
+      <button type="submit" disabled={checking || !password} className={`${primaryClass} disabled:opacity-50`}>
+        {checking ? "Checking…" : "Unlock"}
+      </button>
+    </form>
+  );
 }

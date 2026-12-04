@@ -4,16 +4,24 @@ import QRCode from "qrcode";
 import {
   type ChangeEvent,
   type DragEvent,
+  type FormEvent,
   type InputHTMLAttributes,
   useEffect,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
+import { MAX_PASSWORD_ATTEMPTS, newLinkKey } from "@/lib/auth";
 import { percentOf, randomId } from "@/lib/files";
 import { fromDataTransfer, fromFileList, type PickedFile, titleFor, TooManyFilesError } from "@/lib/pick";
 import { MAX_FILES } from "@/lib/protocol";
-import { type ReceiverView, type SendSnapshot, type SendSource, startSending } from "@/lib/send";
+import {
+  type ReceiverView,
+  type SendSession,
+  type SendSnapshot,
+  type SendSource,
+  startSending,
+} from "@/lib/send";
 import { Fingerprint } from "./fingerprint";
 import { Progress } from "./progress";
 import { FileSummary, OfflineBanner, RouteNote } from "./transfer-bits";
@@ -36,7 +44,15 @@ const buttonClass =
 
 const focusFromInput = "peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2";
 
-const emptySnapshot: SendSnapshot = { link: "connecting", error: null, receivers: [], hash: null };
+const emptySnapshot: SendSnapshot = {
+  link: "connecting",
+  error: null,
+  receivers: [],
+  hash: null,
+  password: false,
+  wrongPasswords: 0,
+  locked: false,
+};
 
 export function Sender() {
   const [source, setSource] = useState<SendSource | null>(null);
@@ -46,10 +62,10 @@ export function Sender() {
   const [notice, setNotice] = useState("");
   const [copied, setCopied] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const stopRef = useRef<(() => void) | null>(null);
+  const sessionRef = useRef<SendSession | null>(null);
   const canShare = useCanShare();
 
-  useEffect(() => () => stopRef.current?.(), []);
+  useEffect(() => () => sessionRef.current?.stop(), []);
 
   useEffect(() => {
     const ignoreDrop = (event: globalThis.DragEvent) => event.preventDefault();
@@ -78,16 +94,17 @@ export function Sender() {
       setNotice("There was nothing to send in that folder.");
       return;
     }
-    stopRef.current?.();
+    sessionRef.current?.stop();
     const roomId = randomId();
-    const newLink = `${location.origin}/r/${roomId}`;
+    const linkKey = newLinkKey();
+    const newLink = `${location.origin}/r/${roomId}#${linkKey.text}`;
     const newSource = { title: titleFor(picked), files: picked };
     setSource(newSource);
     setLink(newLink);
     setNotice("");
     setCopied(false);
     setSnapshot(emptySnapshot);
-    stopRef.current = startSending(newSource, roomId, setSnapshot);
+    sessionRef.current = startSending(newSource, roomId, linkKey.key, setSnapshot);
     QRCode.toString(newLink, {
       type: "svg",
       margin: 0,
@@ -240,16 +257,22 @@ export function Sender() {
             </div>
           )}
 
+          <PasswordSetting
+            key={link}
+            snapshot={snapshot}
+            onChange={(password) => sessionRef.current?.setPassword(password)}
+          />
+
           <LinkState snapshot={snapshot} />
           {sending.length > 0 && <KeepOpenBanner />}
 
-          {snapshot.link !== "error" && snapshot.receivers.length === 0 && (
+          {snapshot.link !== "error" && !snapshot.locked && snapshot.receivers.length === 0 && (
             <p role="status">Waiting for someone to open the link. Keep this tab open.</p>
           )}
           {snapshot.receivers.length > 0 && (
             <ul className="flex flex-col gap-4">
               {snapshot.receivers.map((receiver) => (
-                <ReceiverRow key={receiver.id} receiver={receiver} />
+                <ReceiverRow key={receiver.id} receiver={receiver} password={snapshot.password} />
               ))}
             </ul>
           )}
@@ -279,12 +302,125 @@ function LinkState({ snapshot }: { snapshot: SendSnapshot }) {
   return null;
 }
 
-function ReceiverRow({ receiver }: { receiver: ReceiverView }) {
+function PasswordSetting({
+  snapshot,
+  onChange,
+}: {
+  snapshot: SendSnapshot;
+  onChange: (password: string | null) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [password, setPassword] = useState("");
+  const [shown, setShown] = useState(false);
+
+  function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!password) return;
+    onChange(password);
+    setPassword("");
+    setShown(false);
+    setEditing(false);
+  }
+
+  if (snapshot.locked) {
+    return (
+      <p role="alert" className="text-red-600 dark:text-red-400">
+        Someone entered a wrong password {MAX_PASSWORD_ATTEMPTS} times, so this link is locked. Choose the files
+        again to get a new link.
+      </p>
+    );
+  }
+
+  const wrong =
+    snapshot.wrongPasswords > 0 ? (
+      <p role="status" className="text-sm text-amber-700 dark:text-amber-400">
+        Someone entered a wrong password ({snapshot.wrongPasswords} of {MAX_PASSWORD_ATTEMPTS} tries used).
+      </p>
+    ) : null;
+
+  if (editing) {
+    return (
+      <form onSubmit={save} className="flex flex-col gap-2">
+        <label htmlFor="share-password" className="text-sm font-medium">
+          {snapshot.password ? "New password" : "Password"}
+        </label>
+        <div className="flex gap-2">
+          <input
+            id="share-password"
+            type={shown ? "text" : "password"}
+            autoComplete="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            value={password}
+            onChange={(event) => setPassword(event.target.value)}
+            className="min-w-0 flex-1 rounded-lg border border-zinc-300 bg-transparent px-3 py-2 text-base dark:border-zinc-700"
+          />
+          <button type="button" onClick={() => setShown(!shown)} aria-pressed={shown} className={buttonClass}>
+            {shown ? "Hide" : "Show"}
+          </button>
+        </div>
+        <p className="text-sm text-zinc-600 dark:text-zinc-400">
+          Send it to them another way, not with the link. People who already have the files aren&apos;t affected.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button type="submit" disabled={!password} className={`${buttonClass} disabled:opacity-50`}>
+            Use this password
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPassword("");
+              setEditing(false);
+            }}
+            className={buttonClass}
+          >
+            Cancel
+          </button>
+        </div>
+        {wrong}
+      </form>
+    );
+  }
+
+  if (snapshot.password) {
+    return (
+      <div className="flex flex-col gap-2">
+        <p role="status">Password on. People need it as well as the link.</p>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => setEditing(true)} className={buttonClass}>
+            Change password
+          </button>
+          <button type="button" onClick={() => onChange(null)} className={buttonClass}>
+            Remove password
+          </button>
+        </div>
+        {wrong}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col items-start gap-1">
+      <button type="button" onClick={() => setEditing(true)} className="underline underline-offset-4">
+        Add a password
+      </button>
+      <p className="text-sm text-zinc-600 dark:text-zinc-400">Add it before you share the link.</p>
+      {wrong}
+    </div>
+  );
+}
+
+function ReceiverRow({ receiver, password }: { receiver: ReceiverView; password: boolean }) {
   const { status } = receiver;
   return (
     <li className="flex flex-col gap-2 border-t border-zinc-200 pt-4 first:border-t-0 first:pt-0 dark:border-zinc-800">
       <p className="font-medium">{receiver.number === null ? "New receiver" : `Receiver ${receiver.number}`}</p>
       {status.state === "connecting" && <p role="status">Opened the link. Connecting…</p>}
+      {status.state === "checking" && (
+        <p role="status">
+          {password ? "Connected. Waiting for them to enter the password." : "Connected. Checking their link…"}
+        </p>
+      )}
       {status.state === "ready" && <p role="status">Connected. Waiting for them to press Download.</p>}
       {status.state === "sending" && <Progress label="Sending" progress={status.progress} />}
       {status.state === "delivered" &&

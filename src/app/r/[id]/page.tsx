@@ -1,5 +1,10 @@
+import type { Metadata } from "next";
 import { Suspense } from "react";
 import { Receiver } from "@/components/receiver";
+
+export const metadata: Metadata = {
+  robots: { index: false, follow: false },
+};
 
 export default function ReceivePage(props: PageProps<"/r/[id]">) {
   return (

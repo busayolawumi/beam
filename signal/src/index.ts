@@ -12,6 +12,7 @@ const RELAYED_TYPES = new Set(["description", "candidate"]);
 
 const CLOSE = {
   replaced: [4000, "Replaced by a newer connection"],
+  turnedAway: [4403, "Turned away by the sender"],
   expired: [4404, "Room not found"],
   senderTaken: [4409, "Room already has a sender"],
   senderLeft: [4410, "Sender left"],
@@ -113,10 +114,16 @@ export class Room extends DurableObject<Env> {
     } catch {
       return;
     }
-    if (typeof parsed?.type !== "string" || !RELAYED_TYPES.has(parsed.type)) return;
+    if (typeof parsed?.type !== "string") return;
+
+    if (info.role === "sender" && parsed.type === "kick") {
+      this.receiver(parsed.to)?.close(...CLOSE.turnedAway);
+      return;
+    }
+    if (!RELAYED_TYPES.has(parsed.type)) return;
 
     if (info.role === "sender") {
-      const target = this.sockets("receiver").find((socket) => this.info(socket)?.id === parsed.to);
+      const target = this.receiver(parsed.to);
       target?.send(JSON.stringify({ ...parsed, from: "sender" }));
     } else {
       const relayed = JSON.stringify({ ...parsed, to: undefined, from: info.id });
@@ -201,6 +208,10 @@ export class Room extends DurableObject<Env> {
   private info(ws: WebSocket): SocketInfo | null {
     const info = ws.deserializeAttachment() as SocketInfo | null;
     return info && isRole(info.role) ? info : null;
+  }
+
+  private receiver(id: unknown): WebSocket | undefined {
+    return this.sockets("receiver").find((socket) => this.info(socket)?.id === id);
   }
 
   private sockets(role: Role): WebSocket[] {

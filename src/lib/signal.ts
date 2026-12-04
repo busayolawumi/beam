@@ -4,7 +4,7 @@ type Negotiation =
   | { type: "description"; description: RTCSessionDescriptionInit; connection: string }
   | { type: "candidate"; candidate: RTCIceCandidateInit; connection: string };
 
-export type OutgoingSignal = Negotiation & { to?: string };
+export type OutgoingSignal = (Negotiation & { to?: string }) | { type: "kick"; to: string };
 
 export type IncomingSignal =
   | { type: "welcome"; iceServers: RTCIceServer[]; receivers?: string[]; id?: string; senderOnline?: boolean }
@@ -24,6 +24,7 @@ export interface SignalConnection {
 
 export const CLOSE_CODES = {
   replaced: 4000,
+  turnedAway: 4403,
   expired: 4404,
   senderTaken: 4409,
   senderLeft: 4410,
@@ -34,6 +35,7 @@ export const CLOSE_CODES = {
 
 const FINAL_CODES = new Set<number>([
   CLOSE_CODES.replaced,
+  CLOSE_CODES.turnedAway,
   CLOSE_CODES.expired,
   CLOSE_CODES.senderTaken,
   CLOSE_CODES.senderLeft,

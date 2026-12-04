@@ -1,8 +1,11 @@
 import { createSHA256, type IHasher } from "hash-wasm";
+import { checkProof, derivePasswordKey, importLinkKey, type LinkKey, prove, transcriptOf } from "./auth";
 import { applySignal, createPeerConnection, type Route, watchConnection } from "./peer";
 import { createProgressReporter, type TransferProgress } from "./progress";
 import {
   ACK_EVERY_BYTES,
+  type ChannelMessage,
+  type Denial,
   type FileEntry,
   parseChannelMessage,
   safePaths,
@@ -23,19 +26,25 @@ export type Offer = {
 export type ReceiveStatus =
   | { state: "connecting" }
   | { state: "sender-offline" }
+  | { state: "password"; error: string | null; checking: boolean }
   | { state: "ready"; offer: Offer; canStream: boolean }
   | { state: "receiving"; offer: Offer; progress: TransferProgress }
   | { state: "done"; offer: Offer; hash: string; verified: boolean; url: string | null }
   | { state: "expired" }
   | { state: "sender-left" }
+  | { state: "locked" }
   | { state: "error"; message: string };
 
 export type ReceiveSnapshot = { status: ReceiveStatus; route: Route | null; unstable: boolean };
 
 export interface ReceiveSession {
   download(): void;
+  submitPassword(password: string): void;
   stop(): void;
 }
+
+const LINK_MISMATCH =
+  "This link doesn't match the sender's. Check that you copied all of it, including the part after the #.";
 
 type Transfer = {
   writer: FileWriter;
@@ -47,6 +56,7 @@ type Transfer = {
 
 export function startReceiving(
   roomId: string,
+  linkKey: LinkKey,
   onChange: (snapshot: ReceiveSnapshot) => void,
 ): ReceiveSession {
   let stopped = false;
@@ -60,7 +70,9 @@ export function startReceiving(
   let url: string | null = null;
   let stopWatching = () => {};
   let requestDownload: (() => void) | null = null;
+  let requestUnlock: ((password: string) => void) | null = null;
   let abortTransfer: (() => void) | null = null;
+  const linkCryptoKey = importLinkKey(linkKey);
 
   void prepareDownloads();
 
@@ -73,7 +85,7 @@ export function startReceiving(
     emit();
   };
 
-  const isActive = () => status.state === "ready" || status.state === "receiving";
+  const isActive = () => status.state === "password" || status.state === "ready" || status.state === "receiving";
 
   const closePeer = () => {
     stopWatching();
@@ -81,6 +93,7 @@ export function startReceiving(
     abortTransfer?.();
     abortTransfer = null;
     requestDownload = null;
+    requestUnlock = null;
     peer?.close();
     peer = null;
     connection = null;
@@ -94,11 +107,21 @@ export function startReceiving(
     setStatus({ state: "error", message });
   };
 
+  const end = (next: ReceiveStatus) => {
+    if (done) return;
+    closePeer();
+    done = true;
+    setStatus(next);
+  };
+
   const send = (message: OutgoingSignal) => signal.send(message);
 
   const receive = (channel: RTCDataChannel, current: RTCPeerConnection) => {
     const isCurrent = () => peer === current;
     channel.binaryType = "arraybuffer";
+    let greeted = false;
+    let verified = false;
+    let sentPassword = false;
     let meta: { title: string; count: number; totalSize: number } | null = null;
     let files: FileEntry[] = [];
     let offer: Offer | null = null;
@@ -109,6 +132,81 @@ export function startReceiving(
     abortTransfer = () => {
       transfer?.writer.abort();
       transfer = null;
+    };
+
+    const sendProof = async (password: string | null) => {
+      const transcript = transcriptOf(current, "receiver");
+      if (!transcript) throw new Error("Connection details missing");
+      const message: ChannelMessage = { type: "proof", key: await prove(await linkCryptoKey, "receiver", transcript) };
+      if (password !== null) {
+        message.password = await prove(await derivePasswordKey(linkKey, password), "password", transcript);
+      }
+      sentPassword = password !== null;
+      if (isCurrent() && channel.readyState === "open") sendMessage(channel, message);
+    };
+
+    requestUnlock = (password) => {
+      if (!isCurrent() || status.state !== "password" || status.checking) return;
+      setStatus({ state: "password", error: null, checking: true });
+      sendProof(password).catch(() => fail("Couldn't check the password."));
+    };
+
+    const onHello = async (password: boolean) => {
+      if (greeted) return;
+      greeted = true;
+      if (password) setStatus({ state: "password", error: null, checking: false });
+      else await sendProof(null);
+    };
+
+    const onAccepted = async (proof: string) => {
+      const transcript = transcriptOf(current, "receiver");
+      const genuine = transcript !== null && (await checkProof(await linkCryptoKey, "sender", transcript, proof));
+      if (!isCurrent()) return;
+      if (!genuine) {
+        end({
+          state: "error",
+          message: "Beam couldn't confirm this connection really leads to the sender, so it stopped. Ask them for a new link.",
+        });
+        return;
+      }
+      verified = true;
+      if (status.state === "password") setStatus({ state: "connecting" });
+    };
+
+    const onDenied = (denial: Denial) => {
+      if (denial.reason === "password") {
+        const left = denial.attemptsLeft;
+        setStatus({
+          state: "password",
+          checking: false,
+          error: sentPassword ? `Wrong password. ${left} ${left === 1 ? "try" : "tries"} left.` : null,
+        });
+      } else if (denial.reason === "locked") {
+        end({ state: "locked" });
+      } else {
+        end({ state: "error", message: LINK_MISMATCH });
+      }
+    };
+
+    const handleText = async (data: string) => {
+      const message = parseChannelMessage(data);
+      if (!message) return;
+      if (!verified) {
+        if (message.type === "hello") await onHello(message.password);
+        else if (message.type === "accepted") await onAccepted(message.key);
+        else if (message.type === "denied") onDenied(message);
+        return;
+      }
+      if (message.type === "meta" && !starting) {
+        meta = { title: message.title, count: message.count, totalSize: message.totalSize };
+        files = [];
+        offer = null;
+      } else if (message.type === "files" && meta && !starting) {
+        files.push(...message.files.slice(0, meta.count - files.length));
+        offerReady();
+      } else if (message.type === "end") {
+        await finish(message.sha256).catch(() => fail("The files didn't arrive in full."));
+      }
     };
 
     const offerReady = () => {
@@ -201,20 +299,12 @@ export function startReceiving(
     channel.addEventListener("message", ({ data }) => {
       if (!isCurrent()) return;
       if (typeof data === "string") {
-        const message = parseChannelMessage(data);
-        if (message?.type === "meta" && !starting) {
-          meta = { title: message.title, count: message.count, totalSize: message.totalSize };
-          files = [];
-          offer = null;
-        } else if (message?.type === "files" && meta && !starting) {
-          files.push(...message.files.slice(0, meta.count - files.length));
-          offerReady();
-        } else if (message?.type === "end") {
-          queue = queue.then(() => finish(message.sha256)).catch(() => fail("The files didn't arrive in full."));
-        }
+        queue = queue
+          .then(() => (isCurrent() ? handleText(data) : undefined))
+          .catch(() => fail("Couldn't connect to the sender."));
         return;
       }
-      if (!(data instanceof ArrayBuffer)) return;
+      if (!(data instanceof ArrayBuffer) || !verified) return;
       queue = queue
         .then(() => writeChunk(data))
         .catch(() => fail("The download stopped. It may have been cancelled."));
@@ -299,6 +389,7 @@ export function startReceiving(
         if (peer?.connectionState === "connected" && isActive()) return;
         closePeer();
         if (code === CLOSE_CODES.expired) setStatus({ state: "expired" });
+        else if (code === CLOSE_CODES.turnedAway) setStatus({ state: "error", message: LINK_MISMATCH });
         else if (code === CLOSE_CODES.senderLeft) setStatus({ state: "sender-left" });
         else if (code === CLOSE_CODES.full) {
           setStatus({ state: "error", message: "Five people are already downloading from this link. Try again in a bit." });
@@ -314,6 +405,9 @@ export function startReceiving(
   return {
     download() {
       requestDownload?.();
+    },
+    submitPassword(password) {
+      requestUnlock?.(password);
     },
     stop() {
       stopped = true;

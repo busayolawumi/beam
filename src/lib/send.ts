@@ -1,9 +1,20 @@
 import { createSHA256 } from "hash-wasm";
+import {
+  checkProof,
+  derivePasswordKey,
+  importLinkKey,
+  type LinkKey,
+  MAX_PASSWORD_ATTEMPTS,
+  prove,
+  transcriptOf,
+} from "./auth";
 import { randomId } from "./files";
 import { applySignal, createPeerConnection, type Route, sendOffer, watchConnection } from "./peer";
 import type { PickedFile } from "./pick";
 import { createProgressReporter, type TransferProgress } from "./progress";
 import {
+  type ChannelMessage,
+  type Denial,
   type FileEntry,
   LARGE_CHUNK_BYTES,
   parseChannelMessage,
@@ -17,9 +28,11 @@ import { CLOSE_CODES, connectSignal, type OutgoingSignal, type SignalState } fro
 const READ_BLOCK_BYTES = 1024 * 1024;
 const HIGH_WATER_MARK = 1024 * 1024;
 const LOW_WATER_MARK = 256 * 1024;
+const TURN_AWAY_DELAY_MS = 1000;
 
 export type ReceiverStatus =
   | { state: "connecting" }
+  | { state: "checking" }
   | { state: "ready" }
   | { state: "sending"; progress: TransferProgress }
   | { state: "delivered"; verified: boolean }
@@ -38,22 +51,35 @@ export type SendSnapshot = {
   error: string | null;
   receivers: ReceiverView[];
   hash: string | null;
+  password: boolean;
+  wrongPasswords: number;
+  locked: boolean;
 };
 
 export type SendSource = { title: string; files: PickedFile[] };
 
+export interface SendSession {
+  setPassword(password: string | null): void;
+  stop(): void;
+}
+
 type Receiver = ReceiverView & {
   peer: RTCPeerConnection;
+  channel: RTCDataChannel;
   connection: string;
   restarted: boolean;
+  verified: boolean;
   stopWatching: () => void;
 };
+
+type Proof = Extract<ChannelMessage, { type: "proof" }>;
 
 export function startSending(
   source: SendSource,
   roomId: string,
+  linkKey: LinkKey,
   onChange: (snapshot: SendSnapshot) => void,
-): () => void {
+): SendSession {
   const entries: FileEntry[] = source.files.map(({ file, path }) => ({
     path,
     size: file.size,
@@ -69,6 +95,10 @@ export function startSending(
   let hash: string | null = null;
   let stopped = false;
   let nextNumber = 1;
+  let passwordKey: Promise<CryptoKey> | null = null;
+  let wrongPasswords = 0;
+  let locked = false;
+  const linkCryptoKey = importLinkKey(linkKey);
 
   const emit = () => {
     if (stopped) return;
@@ -76,6 +106,9 @@ export function startSending(
       link,
       error,
       hash,
+      password: passwordKey !== null,
+      wrongPasswords,
+      locked,
       receivers: Array.from(receivers.values(), ({ id, number, route, unstable, status }) => ({
         id,
         number,
@@ -110,6 +143,64 @@ export function startSending(
     update(receiver, { unstable: false, status: { state: "failed", message } });
   };
 
+  const turnAway = (receiver: Receiver, denial: Denial) => {
+    if (receiver.channel.readyState === "open") sendMessage(receiver.channel, denial);
+    setTimeout(() => {
+      signal.send({ type: "kick", to: receiver.id });
+      remove(receiver);
+    }, TURN_AWAY_DELAY_MS);
+  };
+
+  const lock = () => {
+    locked = true;
+    for (const receiver of receivers.values()) {
+      if (!receiver.verified) turnAway(receiver, { type: "denied", reason: "locked" });
+    }
+    emit();
+  };
+
+  const accept = async (receiver: Receiver, proof: Proof) => {
+    const isCurrent = () => receivers.get(receiver.id) === receiver && receiver.channel.readyState === "open";
+    const transcript = transcriptOf(receiver.peer, "sender");
+    const key = await linkCryptoKey;
+    if (!transcript || !(await checkProof(key, "receiver", transcript, proof.key))) {
+      if (isCurrent()) turnAway(receiver, { type: "denied", reason: "link" });
+      return;
+    }
+    if (!isCurrent()) return;
+    if (locked) {
+      turnAway(receiver, { type: "denied", reason: "locked" });
+      return;
+    }
+
+    const required = passwordKey;
+    if (required) {
+      const correct = proof.password !== undefined && (await checkProof(await required, "password", transcript, proof.password));
+      if (!isCurrent()) return;
+      if (!correct) {
+        if (proof.password !== undefined) wrongPasswords++;
+        if (wrongPasswords >= MAX_PASSWORD_ATTEMPTS) {
+          lock();
+        } else {
+          sendMessage(receiver.channel, {
+            type: "denied",
+            reason: "password",
+            attemptsLeft: MAX_PASSWORD_ATTEMPTS - wrongPasswords,
+          });
+          emit();
+        }
+        return;
+      }
+    }
+
+    const reply = await prove(key, "sender", transcript);
+    if (!isCurrent()) return;
+    receiver.verified = true;
+    sendMessage(receiver.channel, { type: "accepted", key: reply });
+    sendFileList(receiver.channel, source.title, entries);
+    update(receiver, { number: receiver.number ?? nextNumber++, status: { state: "ready" } });
+  };
+
   const connect = (id: string) => {
     const existing = receivers.get(id);
     if (existing && (existing.peer.connectionState !== "closed" || existing.status.state === "delivered")) return;
@@ -121,6 +212,8 @@ export function startSending(
     const connection = randomId();
     const send = sendTo(id);
     const peer = createPeerConnection(iceServers, connection, send);
+    const channel = peer.createDataChannel("file", { ordered: true });
+    channel.binaryType = "arraybuffer";
     const receiver: Receiver = {
       id,
       number: existing?.number ?? null,
@@ -128,17 +221,18 @@ export function startSending(
       unstable: false,
       status: { state: "connecting" },
       peer,
+      channel,
       connection,
       restarted: false,
+      verified: false,
       stopWatching: () => {},
     };
     receivers.set(id, receiver);
     emit();
 
-    const channel = peer.createDataChannel("file", { ordered: true });
-    channel.binaryType = "arraybuffer";
     const acks = createAckTracker(channel);
     let started = false;
+    let checking = false;
     let sentHash: string | null = null;
 
     receiver.stopWatching = watchConnection(peer, {
@@ -161,13 +255,28 @@ export function startSending(
     });
 
     channel.addEventListener("open", () => {
-      sendFileList(channel, source.title, entries);
-      update(receiver, { number: receiver.number ?? nextNumber++, status: { state: "ready" } });
+      if (locked) {
+        turnAway(receiver, { type: "denied", reason: "locked" });
+        return;
+      }
+      sendMessage(channel, { type: "hello", password: passwordKey !== null });
+      update(receiver, { status: { state: "checking" } });
     });
 
     channel.addEventListener("message", ({ data }) => {
       if (receivers.get(id) !== receiver || typeof data !== "string") return;
       const message = parseChannelMessage(data);
+      if (message?.type === "proof") {
+        if (receiver.verified || checking) return;
+        checking = true;
+        accept(receiver, message)
+          .catch(() => fail(receiver, "Couldn't check this person's link."))
+          .finally(() => {
+            checking = false;
+          });
+        return;
+      }
+      if (!receiver.verified) return;
       if (message?.type === "ack") {
         acks.update(message.received);
       } else if (message?.type === "start" && !started) {
@@ -239,10 +348,16 @@ export function startSending(
     },
   );
 
-  return () => {
-    stopped = true;
-    for (const receiver of receivers.values()) disconnect(receiver);
-    signal.close();
+  return {
+    setPassword(password) {
+      passwordKey = password ? derivePasswordKey(linkKey, password) : null;
+      emit();
+    },
+    stop() {
+      stopped = true;
+      for (const receiver of receivers.values()) disconnect(receiver);
+      signal.close();
+    },
   };
 }
 

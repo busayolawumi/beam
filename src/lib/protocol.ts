@@ -10,7 +10,15 @@ const FILE_BATCH_JSON_BYTES = 12 * 1024;
 
 export type FileEntry = { path: string; size: number; mime: string; modified: number };
 
+export type Denial =
+  | { type: "denied"; reason: "link" | "locked" }
+  | { type: "denied"; reason: "password"; attemptsLeft: number };
+
 export type ChannelMessage =
+  | { type: "hello"; password: boolean }
+  | { type: "proof"; key: string; password?: string }
+  | { type: "accepted"; key: string }
+  | Denial
   | { type: "meta"; title: string; count: number; totalSize: number }
   | { type: "files"; files: FileEntry[] }
   | { type: "start" }
@@ -19,6 +27,11 @@ export type ChannelMessage =
   | { type: "received"; verified: boolean };
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const PROOF = /^[A-Za-z0-9_-]{43}$/;
+
+function isProof(value: unknown): value is string {
+  return typeof value === "string" && PROOF.test(value);
+}
 
 function isByteCount(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
@@ -44,6 +57,19 @@ export function parseChannelMessage(data: string): ChannelMessage | null {
   }
 
   switch (message?.type) {
+    case "hello":
+      return typeof message.password === "boolean" ? { type: "hello", password: message.password } : null;
+    case "proof":
+      if (!isProof(message.key)) return null;
+      if (message.password === undefined) return { type: "proof", key: message.key };
+      return isProof(message.password) ? { type: "proof", key: message.key, password: message.password } : null;
+    case "accepted":
+      return isProof(message.key) ? { type: "accepted", key: message.key } : null;
+    case "denied":
+      if (message.reason === "link" || message.reason === "locked") return { type: "denied", reason: message.reason };
+      return message.reason === "password" && Number.isSafeInteger(message.attemptsLeft) && message.attemptsLeft >= 0
+        ? { type: "denied", reason: "password", attemptsLeft: message.attemptsLeft }
+        : null;
     case "meta":
       if (
         isShortString(message.title, MAX_TITLE_LENGTH) &&
