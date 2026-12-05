@@ -13,6 +13,50 @@
   --font-mono: var(--font-geist-mono);
 }
 
+@theme {
+  --animate-beam-in: beam-in 280ms 160ms both;
+  --animate-beam-shake: beam-in 200ms both, beam-shake 420ms 80ms;
+  --animate-beam-ring: beam-ring 1.8s ease-out infinite;
+  --animate-beam-blink: beam-blink 1.4s ease-in-out infinite;
+
+  @keyframes beam-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+
+  @keyframes beam-shake {
+    20% {
+      transform: translateX(-6px);
+    }
+    40% {
+      transform: translateX(5px);
+    }
+    60% {
+      transform: translateX(-3px);
+    }
+    80% {
+      transform: translateX(2px);
+    }
+  }
+
+  @keyframes beam-ring {
+    from {
+      box-shadow: 0 0 0 0 rgb(14 165 233 / 0.35);
+    }
+    to {
+      box-shadow: 0 0 0 14px rgb(14 165 233 / 0);
+    }
+  }
+
+  @keyframes beam-blink {
+    50% {
+      opacity: 0.25;
+    }
+  }
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
     --background: #09090b;

@@ -3,17 +3,19 @@
 import QRCode from "qrcode";
 import {
   type ChangeEvent,
-  type DragEvent,
   type FormEvent,
   type InputHTMLAttributes,
+  type ReactNode,
   useEffect,
+  useEffectEvent,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 import { MAX_PASSWORD_ATTEMPTS, newLinkKey } from "@/lib/auth";
-import { percentOf, randomId } from "@/lib/files";
+import { formatBytes, formatDuration, percentOf, randomId } from "@/lib/files";
 import { fromDataTransfer, fromFileList, type PickedFile, titleFor, TooManyFilesError } from "@/lib/pick";
+import type { TransferProgress } from "@/lib/progress";
 import { MAX_FILES } from "@/lib/protocol";
 import {
   type ReceiverView,
@@ -22,6 +24,7 @@ import {
   type SendSource,
   startSending,
 } from "@/lib/send";
+import { DropButton, type DropStage } from "./drop-button";
 import { Fingerprint } from "./fingerprint";
 import { Progress } from "./progress";
 import { FileSummary, OfflineBanner, RouteNote } from "./transfer-bits";
@@ -44,6 +47,8 @@ const buttonClass =
 
 const focusFromInput = "peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2";
 
+const mutedClass = "text-sm text-zinc-600 dark:text-zinc-400";
+
 const emptySnapshot: SendSnapshot = {
   link: "connecting",
   error: null,
@@ -54,6 +59,27 @@ const emptySnapshot: SendSnapshot = {
   locked: false,
 };
 
+const PENDING_STATES = new Set(["connecting", "checking", "ready"]);
+
+function hasFiles(event: globalThis.DragEvent) {
+  return event.dataTransfer?.types.includes("Files") ?? false;
+}
+
+function sendingStage(sending: TransferProgress[]): DropStage {
+  const done = sending.reduce((sum, progress) => sum + progress.done, 0);
+  const total = sending.reduce((sum, progress) => sum + progress.total, 0);
+  const speeds = sending.flatMap((progress) => (progress.bytesPerSecond === null ? [] : [progress.bytesPerSecond]));
+  const lefts = sending.flatMap((progress) => (progress.secondsLeft === null ? [] : [progress.secondsLeft]));
+  const left = lefts.length > 0 ? `${formatDuration(Math.max(...lefts))} left` : "";
+  const speed = speeds.length > 0 ? `${formatBytes(speeds.reduce((sum, value) => sum + value, 0))}/s` : "";
+  return {
+    kind: "sending",
+    percent: percentOf(done, total),
+    wide: speed ? [speed, left].filter(Boolean).join(" · ") : "Measuring speed…",
+    narrow: left,
+  };
+}
+
 export function Sender() {
   const [source, setSource] = useState<SendSource | null>(null);
   const [link, setLink] = useState("");
@@ -61,21 +87,54 @@ export function Sender() {
   const [snapshot, setSnapshot] = useState<SendSnapshot>(emptySnapshot);
   const [notice, setNotice] = useState("");
   const [copied, setCopied] = useState<boolean | null>(false);
+  const [recopied, setRecopied] = useState<boolean | null>(false);
   const [qrOpen, setQrOpen] = useState(false);
-  const linkRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
+  const linkRef = useRef<HTMLInputElement>(null);
   const sessionRef = useRef<SendSession | null>(null);
   const canShare = useCanShare();
 
   useEffect(() => () => sessionRef.current?.stop(), []);
 
+  const onDragChange = useEffectEvent((over: boolean) => {
+    setDragging(over && source === null);
+  });
+
+  const onDropFiles = useEffectEvent((dataTransfer: DataTransfer) => {
+    if (source !== null) return;
+    const collecting = fromDataTransfer(dataTransfer);
+    startFrom(() => collecting);
+  });
+
   useEffect(() => {
-    const ignoreDrop = (event: globalThis.DragEvent) => event.preventDefault();
-    window.addEventListener("dragover", ignoreDrop);
-    window.addEventListener("drop", ignoreDrop);
+    let depth = 0;
+    const enter = (event: globalThis.DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      depth++;
+      onDragChange(true);
+    };
+    const leave = (event: globalThis.DragEvent) => {
+      if (!hasFiles(event)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) onDragChange(false);
+    };
+    const over = (event: globalThis.DragEvent) => event.preventDefault();
+    const drop = (event: globalThis.DragEvent) => {
+      event.preventDefault();
+      depth = 0;
+      onDragChange(false);
+      if (event.dataTransfer && hasFiles(event)) onDropFiles(event.dataTransfer);
+    };
+    window.addEventListener("dragenter", enter);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("dragover", over);
+    window.addEventListener("drop", drop);
     return () => {
-      window.removeEventListener("dragover", ignoreDrop);
-      window.removeEventListener("drop", ignoreDrop);
+      window.removeEventListener("dragenter", enter);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("drop", drop);
     };
   }, []);
 
@@ -105,7 +164,9 @@ export function Sender() {
     setLink(newLink);
     setNotice("");
     setCopied(false);
+    setRecopied(false);
     setQrOpen(false);
+    setDragging(false);
     setSnapshot(emptySnapshot);
     sessionRef.current = startSending(newSource, roomId, linkKey.key, setSnapshot);
     QRCode.toString(newLink, {
@@ -138,13 +199,6 @@ export function Sender() {
     event.target.value = "";
   }
 
-  function drop(event: DragEvent<HTMLElement>) {
-    event.preventDefault();
-    setDragging(false);
-    const collecting = fromDataTransfer(event.dataTransfer);
-    startFrom(() => collecting);
-  }
-
   async function copy() {
     try {
       await navigator.clipboard.writeText(link);
@@ -155,68 +209,119 @@ export function Sender() {
     }
   }
 
+  async function copyAgain() {
+    try {
+      await navigator.clipboard.writeText(link);
+      setRecopied(true);
+    } catch {
+      setRecopied(null);
+    }
+  }
+
   async function share() {
     try {
       await navigator.share({ title: "Beam", url: link });
+      setCopied(true);
     } catch {}
   }
 
   const totalSize = source?.files.reduce((sum, { file }) => sum + file.size, 0) ?? 0;
+  const pending = snapshot.receivers.some((receiver) => PENDING_STATES.has(receiver.status.state));
+  const sendingTo = snapshot.receivers.filter((receiver) => receiver.status.state === "sending");
+  const linkDead = snapshot.link === "error" || snapshot.locked;
+
+  let stage: DropStage;
+  let caption: ReactNode = null;
+  if (!source) {
+    stage = { kind: "idle", dragging };
+    caption = dragging ? null : (
+      <p className={`${mutedClass} pointer-coarse:hidden`}>
+        or drop files or a folder anywhere on the page.{" "}
+        <span>
+          <input id="folder" type="file" className="peer sr-only" onChange={choose} {...folderInputProps} />
+          <label htmlFor="folder" className={`inline-block py-1 underline underline-offset-4 ${focusFromInput}`}>
+            Choose a folder instead
+          </label>
+        </span>
+      </p>
+    );
+  } else if (linkDead) {
+    const limited = !snapshot.locked && snapshot.error === "rate-limited";
+    stage = {
+      kind: "error",
+      message: snapshot.locked ? "Link locked" : limited ? "Too many new links" : "Link stopped working",
+      action: limited ? "Try again" : "New link",
+    };
+    caption = (
+      <p className={mutedClass}>
+        {snapshot.locked
+          ? `Someone entered a wrong password ${MAX_PASSWORD_ATTEMPTS} times, so it's locked. Make a new link to carry on.`
+          : limited
+            ? "Too many links were made from your network. Wait a minute, then try again."
+            : "Make a new link to carry on."}
+      </p>
+    );
+  } else if (sending.length > 0) {
+    stage = sendingStage(sending);
+    caption = (
+      <p className={mutedClass}>
+        {sendingTo.length === 1 && sendingTo[0].number !== null
+          ? `Sending to Receiver ${sendingTo[0].number}`
+          : `Sending to ${sendingTo.length} people`}
+      </p>
+    );
+  } else if (snapshot.hash && !pending) {
+    stage = { kind: "done" };
+    caption = (
+      <p className={mutedClass}>
+        Their copy matches yours. The link still works for others while this tab stays open.{" "}
+        <button type="button" onClick={copyAgain} className="underline underline-offset-4">
+          {recopied ? "Copied" : recopied === null ? "Couldn't copy" : "Copy it again"}
+        </button>
+      </p>
+    );
+  } else if (snapshot.link === "connecting" && snapshot.receivers.length === 0) {
+    stage = { kind: "picked" };
+  } else {
+    const waiting = copied === true || snapshot.receivers.length > 0;
+    stage = {
+      kind: "link",
+      link,
+      copied,
+      waiting,
+      summary: `${source.files.length} ${source.files.length === 1 ? "file" : "files"} · ${formatBytes(totalSize)}`,
+    };
+    caption =
+      copied === null ? (
+        <p role="alert" className="text-sm text-amber-700 dark:text-amber-400">
+          Couldn&apos;t copy. The link is selected, so copy it yourself.
+        </p>
+      ) : (
+        <p className={mutedClass}>
+          {waiting
+            ? "Waiting for someone to open it. Keep this tab open."
+            : "Send them this link. It works while this tab stays open."}
+        </p>
+      );
+  }
 
   return (
     <div className="flex flex-col gap-6">
       <OfflineBanner />
 
-      {source ? (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          <span>
-            <input id="files" type="file" multiple className="peer sr-only" onChange={choose} />
-            <label htmlFor="files" className={`inline-block ${buttonClass} ${focusFromInput}`}>
-              Send different files
-            </label>
-          </span>
-          <span className="pointer-coarse:hidden">
-            <input id="folder" type="file" className="peer sr-only" onChange={choose} {...folderInputProps} />
-            <label htmlFor="folder" className={`inline-block py-1 underline underline-offset-4 ${focusFromInput}`}>
-              or a folder
-            </label>
-          </span>
-        </div>
-      ) : (
-        <div className="flex flex-col gap-3">
-          <input id="files" type="file" multiple className="peer sr-only" onChange={choose} />
-          <label
-            htmlFor="files"
-            onDragEnter={(event) => {
-              event.preventDefault();
-              setDragging(true);
-            }}
-            onDragOver={(event) => event.preventDefault()}
-            onDragLeave={(event) => {
-              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
-            }}
-            onDrop={drop}
-            className={`flex min-h-48 flex-col items-center justify-center gap-1 rounded-xl border-2 border-dashed p-6 text-center ${focusFromInput} ${
-              dragging
-                ? "border-foreground bg-zinc-100 dark:bg-zinc-900"
-                : "border-zinc-300 hover:border-zinc-400 dark:border-zinc-700 dark:hover:border-zinc-600"
-            }`}
-          >
-            <span className="font-medium pointer-coarse:hidden">Drop files or a folder here</span>
-            <span className="text-zinc-600 pointer-coarse:hidden dark:text-zinc-400">or click to choose files</span>
-            <span className="hidden font-medium pointer-coarse:inline">Tap to choose files</span>
-          </label>
-          <span className="self-center pointer-coarse:hidden">
-            <input id="folder" type="file" className="peer sr-only" onChange={choose} {...folderInputProps} />
-            <label htmlFor="folder" className={`inline-block py-1 text-sm underline underline-offset-4 ${focusFromInput}`}>
-              Choose a folder instead
-            </label>
-          </span>
-        </div>
-      )}
+      <div className="flex flex-col items-start gap-3">
+        <DropButton
+          stage={stage}
+          onChoose={choose}
+          onCopy={copy}
+          onRetry={() => source && start(source.files)}
+          linkRef={linkRef}
+        />
+        {caption}
+      </div>
 
       {notice && (
-        <p role="status" className="text-sm text-zinc-600 dark:text-zinc-400">
+        <p role="status" className={mutedClass}>
           {notice}
         </p>
       )}
@@ -229,19 +334,13 @@ export function Sender() {
             totalSize={totalSize}
           />
 
-          <div className="flex flex-col gap-2">
-            <input
-              ref={linkRef}
-              readOnly
-              value={link}
-              aria-label="Share link"
-              onFocus={(event) => event.target.select()}
-              className="min-w-0 rounded-lg border border-zinc-300 bg-transparent px-3 py-2 font-mono text-base dark:border-zinc-700"
-            />
-            <div className="flex flex-wrap gap-2">
-              <button type="button" onClick={copy} className={buttonClass}>
-                {copied ? "Copied" : "Copy link"}
-              </button>
+          {!linkDead && (
+            <div className={`${canShare ? "flex" : "hidden pointer-coarse:flex"} flex-wrap gap-2`}>
+              {canShare && (
+                <button type="button" onClick={share} className={buttonClass}>
+                  Share
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setQrOpen(!qrOpen)}
@@ -250,21 +349,10 @@ export function Sender() {
               >
                 {qrOpen ? "Hide QR code" : "Show QR code"}
               </button>
-              {canShare && (
-                <button type="button" onClick={share} className={buttonClass}>
-                  Share
-                </button>
-              )}
             </div>
-          </div>
-
-          {copied === null && (
-            <p role="alert" className="text-sm text-amber-700 dark:text-amber-400">
-              Couldn&apos;t copy. The link is selected above, so copy it yourself.
-            </p>
           )}
 
-          {qr?.link === link && (
+          {!linkDead && qr?.link === link && (
             <div className={`flex-col items-start gap-2 ${qrOpen ? "flex" : "flex pointer-coarse:hidden"}`}>
               <div
                 role="img"
@@ -272,25 +360,24 @@ export function Sender() {
                 className="size-44 rounded-lg bg-white p-3 [&>svg]:size-full"
                 dangerouslySetInnerHTML={{ __html: qr.svg }}
               />
-              <p className="text-sm text-zinc-600 dark:text-zinc-400">
+              <p className={mutedClass}>
                 <span className="pointer-coarse:hidden">Scan to open on a phone.</span>
                 <span className="hidden pointer-coarse:inline">Let them scan this with their phone&apos;s camera.</span>
               </p>
             </div>
           )}
 
-          <PasswordSetting
-            key={link}
-            snapshot={snapshot}
-            onChange={(password) => sessionRef.current?.setPassword(password)}
-          />
+          {!linkDead && (
+            <PasswordSetting
+              key={link}
+              snapshot={snapshot}
+              onChange={(password) => sessionRef.current?.setPassword(password)}
+            />
+          )}
 
           <LinkState snapshot={snapshot} />
           {sending.length > 0 && <KeepOpenBanner />}
 
-          {snapshot.link !== "error" && !snapshot.locked && snapshot.receivers.length === 0 && (
-            <p role="status">Waiting for someone to open the link. Keep this tab open.</p>
-          )}
           {snapshot.receivers.length > 0 && (
             <ul className="flex flex-col gap-4">
               {snapshot.receivers.map((receiver) => (
@@ -300,6 +387,21 @@ export function Sender() {
           )}
 
           {snapshot.hash && <Fingerprint hash={snapshot.hash} />}
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+            <span>
+              <input id="files" type="file" multiple className="peer sr-only" onChange={choose} />
+              <label htmlFor="files" className={`inline-block ${buttonClass} ${focusFromInput}`}>
+                Send different files
+              </label>
+            </span>
+            <span className="pointer-coarse:hidden">
+              <input id="folder" type="file" className="peer sr-only" onChange={choose} {...folderInputProps} />
+              <label htmlFor="folder" className={`inline-block py-1 underline underline-offset-4 ${focusFromInput}`}>
+                or a folder
+              </label>
+            </span>
+          </div>
         </section>
       )}
     </div>
@@ -307,21 +409,12 @@ export function Sender() {
 }
 
 function LinkState({ snapshot }: { snapshot: SendSnapshot }) {
-  if (snapshot.link === "reconnecting") {
-    return (
-      <p role="status" className="text-sm text-amber-700 dark:text-amber-400">
-        Reconnecting to Beam… New people can&apos;t join until it&apos;s back. Transfers already running carry on.
-      </p>
-    );
-  }
-  if (snapshot.link === "error") {
-    return (
-      <p role="alert" className="text-red-600 dark:text-red-400">
-        {snapshot.error}
-      </p>
-    );
-  }
-  return null;
+  if (snapshot.link !== "reconnecting") return null;
+  return (
+    <p role="status" className="text-sm text-amber-700 dark:text-amber-400">
+      Reconnecting to Beam… New people can&apos;t join until it&apos;s back. Transfers already running carry on.
+    </p>
+  );
 }
 
 function PasswordSetting({
@@ -342,15 +435,6 @@ function PasswordSetting({
     setPassword("");
     setShown(false);
     setEditing(false);
-  }
-
-  if (snapshot.locked) {
-    return (
-      <p role="alert" className="text-red-600 dark:text-red-400">
-        Someone entered a wrong password {MAX_PASSWORD_ATTEMPTS} times, so this link is locked. Choose the files
-        again to get a new link.
-      </p>
-    );
   }
 
   const wrong =

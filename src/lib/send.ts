@@ -48,7 +48,7 @@ export type ReceiverView = {
 
 export type SendSnapshot = {
   link: SignalState | "error";
-  error: string | null;
+  error: "rate-limited" | "closed" | null;
   receivers: ReceiverView[];
   hash: string | null;
   password: boolean;
@@ -91,7 +91,7 @@ export function startSending(
   let iceServers: RTCIceServer[] | null = null;
   let waiting: string[] = [];
   let link: SendSnapshot["link"] = "connecting";
-  let error: string | null = null;
+  let error: SendSnapshot["error"] = null;
   let hash: string | null = null;
   let stopped = false;
   let nextNumber = 1;
@@ -339,10 +339,7 @@ export function startSending(
       },
       onClose(code) {
         link = "error";
-        error =
-          code === CLOSE_CODES.rateLimited
-            ? "Too many links were made from your network. Wait a minute and try again."
-            : "This link stopped working. Choose the files again to get a new link.";
+        error = code === CLOSE_CODES.rateLimited ? "rate-limited" : "closed";
         emit();
       },
     },
