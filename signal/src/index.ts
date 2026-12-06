@@ -8,6 +8,12 @@ const MESSAGE_LIMITS = { sender: 2000, receiver: 300 } as const;
 const SENDER_GRACE_MS = 60_000;
 const TURN_TTL_SECONDS = 12 * 60 * 60;
 const TURN_MIN_REMAINING_MS = 10 * 60 * 60 * 1000;
+const TURN_TIMEOUT_MS = 4000;
+const TURN_REGION_HEADER = "Beam-Turn-Region";
+const TURN_REGIONS = [
+  { slug: "us-west", lat: 45.51, lon: -122.55 },
+  { slug: "eu-central", lat: 49.01, lon: 8.4 },
+];
 const RELAYED_TYPES = new Set(["description", "candidate"]);
 
 const CLOSE = {
@@ -25,6 +31,25 @@ type Role = "sender" | "receiver";
 type SocketInfo = { role: Role; id: string; messages: number };
 type IceServer = { urls: string | string[]; username?: string; credential?: string };
 type CloseReason = (typeof CLOSE)[keyof typeof CLOSE];
+
+function nearestTurnRegion(cf: IncomingRequestCfProperties | undefined): string | null {
+  const lat = Number(cf?.latitude);
+  const lon = Number(cf?.longitude);
+  if (!cf?.latitude || !cf?.longitude || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  const distance = (region: (typeof TURN_REGIONS)[number]) => {
+    const toRad = Math.PI / 180;
+    const dLat = (region.lat - lat) * toRad;
+    const dLon = (region.lon - lon) * toRad;
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat * toRad) * Math.cos(region.lat * toRad) * Math.sin(dLon / 2) ** 2;
+    return Math.asin(Math.sqrt(a));
+  };
+  return TURN_REGIONS.reduce((best, region) => (distance(region) < distance(best) ? region : best)).slug;
+}
+
+function withoutDtls(server: IceServer): IceServer {
+  const urls = typeof server.urls === "string" ? [server.urls] : server.urls;
+  return { ...server, urls: urls.filter((url) => !(url.startsWith("turns:") && url.includes("transport=udp"))) };
+}
 
 function isRole(value: string | null): value is Role {
   return value === "sender" || value === "receiver";
@@ -92,7 +117,7 @@ export class Room extends DurableObject<Env> {
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, [role]);
     server.serializeAttachment({ role, id, messages: 0 } satisfies SocketInfo);
-    this.ctx.waitUntil(this.welcome(server, role, id));
+    this.ctx.waitUntil(this.welcome(server, role, id, request.headers.get(TURN_REGION_HEADER)));
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -150,8 +175,8 @@ export class Room extends DurableObject<Env> {
     await this.ctx.storage.deleteAll();
   }
 
-  private async welcome(ws: WebSocket, role: Role, id: string) {
-    const iceServers = await this.iceServers();
+  private async welcome(ws: WebSocket, role: Role, id: string, region: string | null) {
+    const iceServers = await this.iceServers(region);
     if (ws.readyState !== WebSocket.OPEN) return;
 
     if (role === "sender") {
@@ -165,35 +190,36 @@ export class Room extends DurableObject<Env> {
     }
   }
 
-  private iceServers(): Promise<IceServer[]> {
+  private iceServers(region: string | null): Promise<IceServer[]> {
     if (this.turn && this.turn.expires - Date.now() > TURN_MIN_REMAINING_MS) {
       return Promise.resolve(this.turn.servers);
     }
-    this.turnRequest ??= this.fetchTurn().finally(() => {
+    this.turnRequest ??= this.fetchTurn(region).finally(() => {
       this.turnRequest = null;
     });
     return this.turnRequest;
   }
 
-  private async fetchTurn(): Promise<IceServer[]> {
-    const { TURN_KEY_ID, TURN_KEY_API_TOKEN } = this.env;
-    if (!TURN_KEY_ID || !TURN_KEY_API_TOKEN) return [];
+  private async fetchTurn(region: string | null): Promise<IceServer[]> {
+    const { TURNIX_API_TOKEN } = this.env;
+    if (!TURNIX_API_TOKEN) return [];
     try {
-      const response = await fetch(
-        `https://rtc.live.cloudflare.com/v1/turn/keys/${TURN_KEY_ID}/credentials/generate-ice-servers`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${TURN_KEY_API_TOKEN}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
+      const response = await fetch("https://turnix.io/api/v1/credentials/ice", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${TURNIX_API_TOKEN}`,
+          "Content-Type": "application/json",
         },
-      );
+        body: JSON.stringify({ ttl: TURN_TTL_SECONDS, ...(region && { preferred_region: region }) }),
+        signal: AbortSignal.timeout(TURN_TIMEOUT_MS),
+      });
       if (!response.ok) return [];
-      const data = await response.json<{ iceServers?: unknown }>();
-      const servers = Array.isArray(data.iceServers) ? data.iceServers.filter(isIceServer) : [];
-      this.turn = { servers, expires: Date.now() + TURN_TTL_SECONDS * 1000 };
+      const data = await response.json<{ iceServers?: unknown; expiresAt?: unknown }>();
+      const servers = Array.isArray(data.iceServers)
+        ? data.iceServers.filter(isIceServer).map(withoutDtls).filter((server) => server.urls.length > 0)
+        : [];
+      const expiresAt = typeof data.expiresAt === "string" ? Date.parse(data.expiresAt) : NaN;
+      this.turn = { servers, expires: Number.isNaN(expiresAt) ? Date.now() + TURN_TTL_SECONDS * 1000 : expiresAt };
       return servers;
     } catch {
       return [];
@@ -237,6 +263,10 @@ export default {
     const { success } = await limiter.limit({ key: ip });
     if (!success) return rejectSocket(CLOSE.rateLimited);
 
-    return env.ROOMS.getByName(roomId).fetch(request);
+    const forwarded = new Request(request);
+    forwarded.headers.delete(TURN_REGION_HEADER);
+    const region = nearestTurnRegion(request.cf);
+    if (region) forwarded.headers.set(TURN_REGION_HEADER, region);
+    return env.ROOMS.getByName(roomId).fetch(forwarded);
   },
 } satisfies ExportedHandler<Env>;
