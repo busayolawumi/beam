@@ -252,6 +252,7 @@ export function Sender({ intro }: { intro: ReactNode }) {
   const pending = snapshot.receivers.some((receiver) => PENDING_STATES.has(receiver.status.state));
   const sendingTo = snapshot.receivers.filter((receiver) => receiver.status.state === "sending");
   const linkDead = snapshot.link === "error" || snapshot.locked;
+  const linkReady = !linkDead && snapshot.link !== "connecting";
 
   let stage: DropStage;
   let caption: ReactNode = null;
@@ -343,7 +344,7 @@ export function Sender({ intro }: { intro: ReactNode }) {
       : stage.kind === "error" && !snapshot.locked && snapshot.error === "check-failed"
         ? "Couldn't make your link"
         : HEADINGS[stage.kind];
-  const qrSvg = !linkDead && qr?.link === link ? qr.svg : null;
+  const qrSvg = linkReady && qr?.link === link ? qr.svg : null;
 
   return (
     <div className="flex flex-col items-center gap-12 sm:gap-16">
@@ -400,7 +401,7 @@ export function Sender({ intro }: { intro: ReactNode }) {
               totalSize={totalSize}
             />
 
-            {!linkDead && (
+            {linkReady && (
               <div className={`${canShare ? "flex" : "hidden pointer-coarse:flex"} flex-wrap gap-2`}>
                 {canShare && (
                   <button type="button" onClick={share} className={buttonClass}>
@@ -418,7 +419,7 @@ export function Sender({ intro }: { intro: ReactNode }) {
               </div>
             )}
 
-            {!linkDead && (
+            {linkReady && (
               <PasswordSetting
                 key={link}
                 snapshot={snapshot}
