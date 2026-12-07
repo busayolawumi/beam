@@ -4,7 +4,12 @@ type Negotiation =
   | { type: "description"; description: RTCSessionDescriptionInit; connection: string }
   | { type: "candidate"; candidate: RTCIceCandidateInit; connection: string };
 
-export type OutgoingSignal = (Negotiation & { to?: string }) | { type: "kick"; to: string };
+export type Outcome = "direct" | "relay" | "failed" | "dropped";
+
+export type OutgoingSignal =
+  | (Negotiation & { to?: string })
+  | { type: "kick"; to: string }
+  | { type: "stats"; to: string; event: Outcome };
 
 export type IncomingSignal =
   | { type: "welcome"; iceServers: RTCIceServer[]; receivers?: string[]; id?: string; senderOnline?: boolean }
@@ -55,6 +60,10 @@ function signalUrl(): string {
     return LOCAL_SIGNAL_URL;
   }
   return process.env.NEXT_PUBLIC_SIGNAL_URL ?? LOCAL_SIGNAL_URL;
+}
+
+export function signalHttpUrl(): string {
+  return signalUrl().replace(/^ws/, "http");
 }
 
 export function connectSignal(

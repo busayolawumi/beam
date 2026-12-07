@@ -2,10 +2,15 @@ import type { NextConfig } from "next";
 
 const isDev = process.env.NODE_ENV === "development";
 
-const signalOrigins = [
-  ...(process.env.NEXT_PUBLIC_SIGNAL_URL ? [new URL(process.env.NEXT_PUBLIC_SIGNAL_URL).origin] : []),
+const signalUrls = [
+  ...(process.env.NEXT_PUBLIC_SIGNAL_URL ? [process.env.NEXT_PUBLIC_SIGNAL_URL] : []),
   ...(process.env.VERCEL ? [] : ["ws://localhost:8787"]),
 ];
+
+const signalOrigins = signalUrls.flatMap((url) => [
+  new URL(url).origin,
+  new URL(url.replace(/^ws/, "http")).origin,
+]);
 
 const turnstileOrigin = "https://challenges.cloudflare.com";
 

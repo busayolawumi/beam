@@ -19,6 +19,12 @@ const TURN_REGIONS = [
   { slug: "eu-central", lat: 49.01, lon: 8.4 },
 ];
 const RELAYED_TYPES = new Set(["description", "candidate"]);
+const STATS_PATH = "/stats";
+const STATS_DEFAULT_DAYS = 30;
+const STATS_MAX_DAYS = 366;
+const STATS_MIN_PASSWORD_LENGTH = 12;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const OUTCOMES = new Set(["direct", "relay", "failed", "dropped"]);
 
 const CLOSE = {
   replaced: [4000, "Replaced by a newer connection"],
@@ -33,7 +39,9 @@ const CLOSE = {
 } as const;
 
 type Role = "sender" | "receiver";
-type SocketInfo = { role: Role; id: string; messages: number; region?: string | null };
+type SocketInfo = { role: Role; id: string; messages: number; region?: string | null; counted?: boolean };
+type StatsEvent = "link" | "join" | "direct" | "relay" | "failed" | "dropped";
+type TurnixUsage = { usedGb: number; limitGb: number };
 type IceServer = { urls: string | string[]; username?: string; credential?: string };
 type CloseReason = (typeof CLOSE)[keyof typeof CLOSE];
 
@@ -53,23 +61,120 @@ function nearestTurnRegion(cf: IncomingRequestCfProperties | undefined): string 
 
 let turnUsage: { overBudget: boolean; checked: number } | null = null;
 
-async function turnOverBudget(token: string): Promise<boolean> {
-  if (turnUsage && Date.now() - turnUsage.checked < TURN_USAGE_CACHE_MS) return turnUsage.overBudget;
+async function turnixUsage(token: string): Promise<TurnixUsage | null> {
   try {
     const response = await fetch("https://turnix.io/api/v1/usage/current", {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(TURN_TIMEOUT_MS),
     });
-    if (!response.ok) return false;
+    if (!response.ok) return null;
     const data = await response.json<Record<string, unknown>>();
-    const used = Number(data.current_period_usage_gb);
-    const limit = Number(data.limit_before_overage_gb ?? data.limit_before_avarage_gb);
-    if (!Number.isFinite(used) || !Number.isFinite(limit) || limit <= 0) return false;
-    turnUsage = { overBudget: used >= limit * TURN_BUDGET_SHARE, checked: Date.now() };
-    return turnUsage.overBudget;
+    const usedGb = Number(data.current_period_usage_gb);
+    const limitGb = Number(data.limit_before_overage_gb ?? data.limit_before_avarage_gb);
+    if (!Number.isFinite(usedGb) || !Number.isFinite(limitGb) || limitGb <= 0) return null;
+    return { usedGb, limitGb };
   } catch {
-    return false;
+    return null;
   }
+}
+
+async function turnOverBudget(token: string): Promise<boolean> {
+  if (turnUsage && Date.now() - turnUsage.checked < TURN_USAGE_CACHE_MS) return turnUsage.overBudget;
+  const usage = await turnixUsage(token);
+  if (!usage) return false;
+  turnUsage = { overBudget: usage.usedGb >= usage.limitGb * TURN_BUDGET_SHARE, checked: Date.now() };
+  return turnUsage.overBudget;
+}
+
+function utcDay(time: number): string {
+  return new Date(time).toISOString().slice(0, 10);
+}
+
+let statsTable: Promise<unknown> | null = null;
+
+function ensureStatsTable(db: D1Database): Promise<unknown> {
+  statsTable ??= db
+    .prepare(
+      "CREATE TABLE IF NOT EXISTS daily (day TEXT NOT NULL, event TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, event)) WITHOUT ROWID",
+    )
+    .run()
+    .catch((error: unknown) => {
+      statsTable = null;
+      throw error;
+    });
+  return statsTable;
+}
+
+function record(db: D1Database, event: StatsEvent): Promise<unknown> {
+  return ensureStatsTable(db)
+    .then(() =>
+      db
+        .prepare(
+          "INSERT INTO daily (day, event, count) VALUES (?1, ?2, 1) ON CONFLICT (day, event) DO UPDATE SET count = count + 1",
+        )
+        .bind(utcDay(Date.now()), event)
+        .run(),
+    )
+    .catch(() => null);
+}
+
+async function digest(text: string): Promise<ArrayBuffer> {
+  return crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+}
+
+async function hasStatsPassword(header: string | null, password: string | undefined): Promise<boolean> {
+  if (!password || password.length < STATS_MIN_PASSWORD_LENGTH || !header?.startsWith("Bearer ")) return false;
+  const [given, expected] = await Promise.all([digest(header.slice("Bearer ".length)), digest(password)]);
+  return crypto.subtle.timingSafeEqual(given, expected);
+}
+
+async function serveStats(request: Request, env: Env): Promise<Response> {
+  const origin = request.headers.get("Origin");
+  if (origin !== null && !isAllowedOrigin(origin, env.ALLOWED_ORIGINS)) {
+    return new Response("Forbidden", { status: 403 });
+  }
+  const headers: Record<string, string> = { "Cache-Control": "no-store", Vary: "Origin" };
+  if (origin) headers["Access-Control-Allow-Origin"] = origin;
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        ...headers,
+        "Access-Control-Allow-Methods": "GET",
+        "Access-Control-Allow-Headers": "Authorization",
+        "Access-Control-Max-Age": "86400",
+      },
+    });
+  }
+  if (request.method !== "GET") return new Response("Method not allowed", { status: 405, headers });
+
+  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  const { success } = await env.STATS_LIMITER.limit({ key: ip });
+  if (!success) return new Response("Too many requests", { status: 429, headers });
+  if (!(await hasStatsPassword(request.headers.get("Authorization"), env.STATS_PASSWORD))) {
+    return new Response("Unauthorized", { status: 401, headers });
+  }
+
+  const requested = Math.floor(Number(new URL(request.url).searchParams.get("days") ?? NaN));
+  const days = Number.isFinite(requested)
+    ? Math.min(Math.max(requested, 1), STATS_MAX_DAYS)
+    : STATS_DEFAULT_DAYS;
+  const now = Date.now();
+  const since = utcDay(now - (days - 1) * DAY_MS);
+  const [rows, turn] = await Promise.all([
+    ensureStatsTable(env.STATS)
+      .then(() =>
+        env.STATS.prepare("SELECT day, event, count FROM daily WHERE day >= ?1 ORDER BY day")
+          .bind(since)
+          .all<{ day: string; event: string; count: number }>(),
+      )
+      .then(({ results }) => results)
+      .catch(() => null),
+    env.TURNIX_API_TOKEN ? turnixUsage(env.TURNIX_API_TOKEN) : null,
+  ]);
+  if (!rows) return new Response("Stats unavailable", { status: 503, headers });
+  return Response.json({ since, today: utcDay(now), rows, turn }, { headers });
 }
 
 async function passesCheck(token: string | null, secret: string | undefined): Promise<boolean> {
@@ -156,6 +261,7 @@ export class Room extends DurableObject<Env> {
           return rejectSocket(CLOSE.checkFailed);
         }
         await this.ctx.storage.put("senderKey", key);
+        this.count("link");
       }
       for (const previous of this.sockets("sender")) previous.close(...CLOSE.replaced);
     } else {
@@ -169,6 +275,7 @@ export class Room extends DurableObject<Env> {
     const region = request.headers.get(TURN_REGION_HEADER);
     server.serializeAttachment({ role, id, messages: 0, region } satisfies SocketInfo);
     this.ctx.waitUntil(this.welcome(server, role, id));
+    if (role === "receiver") this.count("join");
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -194,6 +301,10 @@ export class Room extends DurableObject<Env> {
 
     if (info.role === "sender" && parsed.type === "kick") {
       this.receiver(parsed.to)?.close(...CLOSE.turnedAway);
+      return;
+    }
+    if (info.role === "sender" && parsed.type === "stats") {
+      this.countOutcome(parsed.to, parsed.event);
       return;
     }
     if (!RELAYED_TYPES.has(parsed.type)) return;
@@ -280,6 +391,19 @@ export class Room extends DurableObject<Env> {
     }
   }
 
+  private count(event: StatsEvent) {
+    this.ctx.waitUntil(record(this.env.STATS, event));
+  }
+
+  private countOutcome(to: unknown, event: unknown) {
+    if (typeof event !== "string" || !OUTCOMES.has(event)) return;
+    const target = this.receiver(to);
+    const info = target && this.info(target);
+    if (!target || !info || info.counted) return;
+    target.serializeAttachment({ ...info, counted: true } satisfies SocketInfo);
+    this.count(event as StatsEvent);
+  }
+
   private broadcast(role: Role, message: object) {
     const text = JSON.stringify(message);
     for (const socket of this.sockets(role)) socket.send(text);
@@ -302,6 +426,7 @@ export class Room extends DurableObject<Env> {
 export default {
   async fetch(request, env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === STATS_PATH) return serveStats(request, env);
     const roomId = url.pathname.match(ROOM_PATH)?.[1];
     if (!roomId) return new Response("Not found", { status: 404 });
     if (request.headers.get("Upgrade") !== "websocket") {

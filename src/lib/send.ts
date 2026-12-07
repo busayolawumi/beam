@@ -23,7 +23,7 @@ import {
   SMALL_CHUNK_BYTES,
   UNACKED_WINDOW_BYTES,
 } from "./protocol";
-import { CLOSE_CODES, connectSignal, type OutgoingSignal, type SignalState } from "./signal";
+import { CLOSE_CODES, connectSignal, type Outcome, type OutgoingSignal, type SignalState } from "./signal";
 
 const READ_BLOCK_BYTES = 1024 * 1024;
 const HIGH_WATER_MARK = 1024 * 1024;
@@ -140,6 +140,8 @@ export function startSending(
     emit();
   };
 
+  const reportOutcome = (receiver: Receiver, event: Outcome) => signal.send({ type: "stats", to: receiver.id, event });
+
   const fail = (receiver: Receiver, message: string) => {
     disconnect(receiver);
     update(receiver, { unstable: false, status: { state: "failed", message } });
@@ -250,8 +252,13 @@ export function startSending(
       onLost: (neverConnected) => {
         const state = receiver.status.state;
         if (state === "delivered") disconnect(receiver);
-        else if (state === "sending") fail(receiver, "The connection dropped. They can reload the link to try again.");
-        else if (neverConnected) fail(receiver, "Couldn't connect to this person. Their network may be blocking it.");
+        else if (state === "sending") {
+          reportOutcome(receiver, "dropped");
+          fail(receiver, "The connection dropped. They can reload the link to try again.");
+        } else if (neverConnected) {
+          reportOutcome(receiver, "failed");
+          fail(receiver, "Couldn't connect to this person. Their network may be blocking it.");
+        }
         else remove(receiver);
       },
     });
@@ -291,10 +298,13 @@ export function startSending(
             sentHash = result;
           })
           .catch(() => {
-            if (receiver.status.state === "sending") fail(receiver, "The transfer was interrupted.");
+            if (receiver.status.state !== "sending") return;
+            reportOutcome(receiver, "dropped");
+            fail(receiver, "The transfer was interrupted.");
           });
       } else if (message?.type === "received" && sentHash) {
         if (message.verified) hash = sentHash;
+        reportOutcome(receiver, receiver.route ?? "direct");
         update(receiver, { unstable: false, status: { state: "delivered", verified: message.verified } });
       }
     });

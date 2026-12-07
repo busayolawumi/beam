@@ -10,6 +10,7 @@
     "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "d1_databases": [{ "binding": "STATS", "database_name": "beam-stats" }],
   "observability": {
     "enabled": false,
     "logs": { "enabled": false, "invocation_logs": false },
@@ -17,7 +18,8 @@
   },
   "ratelimits": [
     { "name": "CREATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 10, "period": 60 } },
-    { "name": "JOIN_LIMITER", "namespace_id": "1002", "simple": { "limit": 60, "period": 60 } }
+    { "name": "JOIN_LIMITER", "namespace_id": "1002", "simple": { "limit": 60, "period": 60 } },
+    { "name": "STATS_LIMITER", "namespace_id": "1003", "simple": { "limit": 5, "period": 60 } }
   ],
   "env": {
     "dev": {
@@ -28,9 +30,11 @@
       "durable_objects": {
         "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
       },
+      "d1_databases": [{ "binding": "STATS", "database_name": "beam-stats-dev" }],
       "ratelimits": [
         { "name": "CREATE_LIMITER", "namespace_id": "2001", "simple": { "limit": 10, "period": 60 } },
-        { "name": "JOIN_LIMITER", "namespace_id": "2002", "simple": { "limit": 60, "period": 60 } }
+        { "name": "JOIN_LIMITER", "namespace_id": "2002", "simple": { "limit": 60, "period": 60 } },
+        { "name": "STATS_LIMITER", "namespace_id": "2003", "simple": { "limit": 5, "period": 60 } }
       ]
     }
   }
