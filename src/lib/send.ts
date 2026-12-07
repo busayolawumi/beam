@@ -312,13 +312,14 @@ export function startSending(
       onMessage(message) {
         switch (message.type) {
           case "welcome": {
-            iceServers = message.iceServers ?? [];
+            iceServers = message.iceServers?.length ? message.iceServers : (iceServers ?? []);
             const ids = [...(message.receivers ?? []), ...waiting];
             waiting = [];
             for (const id of ids) connect(id);
             break;
           }
           case "peer-joined":
+            if (message.iceServers?.length) iceServers = message.iceServers;
             connect(message.peer);
             break;
           case "peer-left": {

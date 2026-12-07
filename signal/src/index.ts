@@ -9,6 +9,8 @@ const SENDER_GRACE_MS = 60_000;
 const TURN_TTL_SECONDS = 12 * 60 * 60;
 const TURN_MIN_REMAINING_MS = 10 * 60 * 60 * 1000;
 const TURN_TIMEOUT_MS = 4000;
+const TURN_BUDGET_SHARE = 0.8;
+const TURN_USAGE_CACHE_MS = 5 * 60 * 1000;
 const TURN_REGION_HEADER = "Beam-Turn-Region";
 const TURN_REGIONS = [
   { slug: "us-west", lat: 45.51, lon: -122.55 },
@@ -28,7 +30,7 @@ const CLOSE = {
 } as const;
 
 type Role = "sender" | "receiver";
-type SocketInfo = { role: Role; id: string; messages: number };
+type SocketInfo = { role: Role; id: string; messages: number; region?: string | null };
 type IceServer = { urls: string | string[]; username?: string; credential?: string };
 type CloseReason = (typeof CLOSE)[keyof typeof CLOSE];
 
@@ -44,6 +46,27 @@ function nearestTurnRegion(cf: IncomingRequestCfProperties | undefined): string 
     return Math.asin(Math.sqrt(a));
   };
   return TURN_REGIONS.reduce((best, region) => (distance(region) < distance(best) ? region : best)).slug;
+}
+
+let turnUsage: { overBudget: boolean; checked: number } | null = null;
+
+async function turnOverBudget(token: string): Promise<boolean> {
+  if (turnUsage && Date.now() - turnUsage.checked < TURN_USAGE_CACHE_MS) return turnUsage.overBudget;
+  try {
+    const response = await fetch("https://turnix.io/api/v1/usage/current", {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(TURN_TIMEOUT_MS),
+    });
+    if (!response.ok) return false;
+    const data = await response.json<Record<string, unknown>>();
+    const used = Number(data.current_period_usage_gb);
+    const limit = Number(data.limit_before_overage_gb ?? data.limit_before_avarage_gb);
+    if (!Number.isFinite(used) || !Number.isFinite(limit) || limit <= 0) return false;
+    turnUsage = { overBudget: used >= limit * TURN_BUDGET_SHARE, checked: Date.now() };
+    return turnUsage.overBudget;
+  } catch {
+    return false;
+  }
 }
 
 function withoutDtls(server: IceServer): IceServer {
@@ -116,8 +139,9 @@ export class Room extends DurableObject<Env> {
     const id = role === "sender" ? "sender" : crypto.randomUUID();
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, [role]);
-    server.serializeAttachment({ role, id, messages: 0 } satisfies SocketInfo);
-    this.ctx.waitUntil(this.welcome(server, role, id, request.headers.get(TURN_REGION_HEADER)));
+    const region = request.headers.get(TURN_REGION_HEADER);
+    server.serializeAttachment({ role, id, messages: 0, region } satisfies SocketInfo);
+    this.ctx.waitUntil(this.welcome(server, role, id));
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -175,25 +199,28 @@ export class Room extends DurableObject<Env> {
     await this.ctx.storage.deleteAll();
   }
 
-  private async welcome(ws: WebSocket, role: Role, id: string, region: string | null) {
-    const iceServers = await this.iceServers(region);
-    if (ws.readyState !== WebSocket.OPEN) return;
-
+  private async welcome(ws: WebSocket, role: Role, id: string) {
     if (role === "sender") {
+      const iceServers = this.sockets("receiver").length > 0 ? await this.iceServers() : [];
+      if (ws.readyState !== WebSocket.OPEN) return;
       const receivers = this.sockets("receiver").map((socket) => this.info(socket)?.id);
       ws.send(JSON.stringify({ type: "welcome", iceServers, receivers }));
-      this.broadcast("receiver", { type: "sender-online" });
+      this.broadcast("receiver", { type: "sender-online", iceServers });
     } else {
       const senderOnline = this.sockets("sender").length > 0;
+      const iceServers = senderOnline ? await this.iceServers() : [];
+      if (ws.readyState !== WebSocket.OPEN) return;
       ws.send(JSON.stringify({ type: "welcome", id, iceServers, senderOnline }));
-      this.broadcast("sender", { type: "peer-joined", peer: id });
+      this.broadcast("sender", { type: "peer-joined", peer: id, iceServers });
     }
   }
 
-  private iceServers(region: string | null): Promise<IceServer[]> {
+  private iceServers(): Promise<IceServer[]> {
     if (this.turn && this.turn.expires - Date.now() > TURN_MIN_REMAINING_MS) {
       return Promise.resolve(this.turn.servers);
     }
+    const sender = this.sockets("sender")[0];
+    const region = (sender && this.info(sender)?.region) ?? null;
     this.turnRequest ??= this.fetchTurn(region).finally(() => {
       this.turnRequest = null;
     });
@@ -202,7 +229,7 @@ export class Room extends DurableObject<Env> {
 
   private async fetchTurn(region: string | null): Promise<IceServer[]> {
     const { TURNIX_API_TOKEN } = this.env;
-    if (!TURNIX_API_TOKEN) return [];
+    if (!TURNIX_API_TOKEN || (await turnOverBudget(TURNIX_API_TOKEN))) return [];
     try {
       const response = await fetch("https://turnix.io/api/v1/credentials/ice", {
         method: "POST",

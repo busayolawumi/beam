@@ -355,7 +355,7 @@ export function startReceiving(
       onMessage(message) {
         switch (message.type) {
           case "welcome":
-            iceServers = message.iceServers ?? [];
+            if (message.iceServers?.length) iceServers = message.iceServers;
             if (message.senderOnline === false) setStatus({ state: "sender-offline" });
             break;
           case "sender-offline":
@@ -365,6 +365,7 @@ export function startReceiving(
             }
             break;
           case "sender-online":
+            if (message.iceServers?.length) iceServers = message.iceServers;
             if (status.state === "sender-offline") setStatus({ state: "connecting" });
             break;
           case "description":

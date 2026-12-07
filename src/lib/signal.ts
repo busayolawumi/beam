@@ -8,10 +8,10 @@ export type OutgoingSignal = (Negotiation & { to?: string }) | { type: "kick"; t
 
 export type IncomingSignal =
   | { type: "welcome"; iceServers: RTCIceServer[]; receivers?: string[]; id?: string; senderOnline?: boolean }
-  | { type: "peer-joined"; peer: string }
+  | { type: "peer-joined"; peer: string; iceServers?: RTCIceServer[] }
   | { type: "peer-left"; peer: string }
   | { type: "sender-offline" }
-  | { type: "sender-online" }
+  | { type: "sender-online"; iceServers?: RTCIceServer[] }
   | (Negotiation & { from: string });
 
 export type SignalState = "connecting" | "open" | "reconnecting";
