@@ -387,7 +387,7 @@ export function Sender({ intro }: { intro: ReactNode }) {
               {notice}
             </p>
           )}
-          <div ref={checkRef} className={source ? "empty:hidden" : "hidden"} />
+          <div ref={checkRef} className={stage.kind === "picked" ? "empty:hidden" : "hidden"} />
         </div>
       </section>
 

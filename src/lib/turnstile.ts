@@ -58,6 +58,7 @@ export function createHumanCheck(container: HTMLElement, onNeedsTick: (needed: b
   let widgetId: string | null = null;
   let token: string | null = null;
   let removed = false;
+  let spent = false;
   let failure: Error | null = null;
   let waiters: { resolve: (token: string) => void; reject: (error: Error) => void }[] = [];
 
@@ -68,7 +69,7 @@ export function createHumanCheck(container: HTMLElement, onNeedsTick: (needed: b
       if (token) {
         waiter.resolve(token);
         token = null;
-        if (turnstile && widgetId) turnstile.reset(widgetId);
+        spent = true;
       } else if (failure) {
         waiter.reject(failure);
       } else {
@@ -120,13 +121,14 @@ export function createHumanCheck(container: HTMLElement, onNeedsTick: (needed: b
 
   return {
     take() {
-      if (failure && !token) {
+      if (!token && (failure || spent)) {
         failure = null;
+        spent = false;
         if (turnstile && widgetId) turnstile.reset(widgetId);
         else mount();
       }
       return new Promise((resolve, reject) => {
-        waiters.push({ resolve, reject });
+        waiters = [{ resolve, reject }];
         settle();
       });
     },
