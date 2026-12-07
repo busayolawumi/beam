@@ -48,7 +48,7 @@ export type ReceiverView = {
 
 export type SendSnapshot = {
   link: SignalState | "error";
-  error: "rate-limited" | "closed" | null;
+  error: "rate-limited" | "check-failed" | "closed" | null;
   receivers: ReceiverView[];
   hash: string | null;
   password: boolean;
@@ -78,6 +78,7 @@ export function startSending(
   source: SendSource,
   roomId: string,
   linkKey: LinkKey,
+  check: Promise<string>,
   onChange: (snapshot: SendSnapshot) => void,
 ): SendSession {
   const entries: FileEntry[] = source.files.map(({ file, path }) => ({
@@ -91,6 +92,7 @@ export function startSending(
   let iceServers: RTCIceServer[] | null = null;
   let waiting: string[] = [];
   let link: SendSnapshot["link"] = "connecting";
+  let opened = false;
   let error: SendSnapshot["error"] = null;
   let hash: string | null = null;
   let stopped = false;
@@ -302,10 +304,11 @@ export function startSending(
 
   const signal = connectSignal(
     roomId,
-    { role: "sender", token: randomId(), reconnect: true },
+    { role: "sender", token: randomId(), check, reconnect: true },
     {
       onState(state) {
         link = state;
+        if (state === "open") opened = true;
         if (state === "open") error = null;
         emit();
       },
@@ -340,7 +343,12 @@ export function startSending(
       },
       onClose(code) {
         link = "error";
-        error = code === CLOSE_CODES.rateLimited ? "rate-limited" : "closed";
+        error =
+          code === CLOSE_CODES.rateLimited
+            ? "rate-limited"
+            : code === CLOSE_CODES.checkFailed && !opened
+              ? "check-failed"
+              : "closed";
         emit();
       },
     },

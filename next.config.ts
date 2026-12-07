@@ -7,14 +7,16 @@ const signalOrigins = [
   ...(process.env.VERCEL ? [] : ["ws://localhost:8787"]),
 ];
 
+const turnstileOrigin = "https://challenges.cloudflare.com";
+
 const contentSecurityPolicy = [
   "default-src 'self'",
-  `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'${isDev ? " 'unsafe-eval'" : ""}`,
+  `script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'${isDev ? " 'unsafe-eval'" : ""} ${turnstileOrigin}`,
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob:",
   "font-src 'self'",
   ["connect-src 'self'", ...signalOrigins].join(" "),
-  "frame-src 'self'",
+  `frame-src 'self' ${turnstileOrigin}`,
   "worker-src 'self'",
   "manifest-src 'self'",
   "object-src 'none'",

@@ -22,7 +22,8 @@
   "env": {
     "dev": {
       "vars": {
-        "ALLOWED_ORIGINS": "http://localhost:3000,http://127.0.0.1:3000,https://*.trycloudflare.com"
+        "ALLOWED_ORIGINS": "http://localhost:3000,http://127.0.0.1:3000,https://*.trycloudflare.com",
+        "TURNSTILE_SECRET": "1x0000000000000000000000000000000AA"
       },
       "durable_objects": {
         "bindings": [{ "name": "ROOMS", "class_name": "Room" }]

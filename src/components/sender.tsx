@@ -17,6 +17,7 @@ import { formatBytes, formatDuration, percentOf, randomId } from "@/lib/files";
 import { fromDataTransfer, fromFileList, type PickedFile, titleFor, TooManyFilesError } from "@/lib/pick";
 import type { TransferProgress } from "@/lib/progress";
 import { MAX_FILES } from "@/lib/protocol";
+import { createHumanCheck, type HumanCheck } from "@/lib/turnstile";
 import {
   type ReceiverView,
   type SendSession,
@@ -101,9 +102,21 @@ export function Sender({ intro }: { intro: ReactNode }) {
   const [dragging, setDragging] = useState(false);
   const linkRef = useRef<HTMLInputElement>(null);
   const sessionRef = useRef<SendSession | null>(null);
+  const checkRef = useRef<HTMLDivElement>(null);
+  const humanRef = useRef<HumanCheck | null>(null);
   const canShare = useCanShare();
 
   useEffect(() => () => sessionRef.current?.stop(), []);
+
+  useEffect(() => {
+    if (!checkRef.current) return;
+    const check = createHumanCheck(checkRef.current);
+    humanRef.current = check;
+    return () => {
+      check.remove();
+      humanRef.current = null;
+    };
+  }, []);
 
   const onDragChange = useEffectEvent((over: boolean) => {
     setDragging(over && source === null);
@@ -177,7 +190,8 @@ export function Sender({ intro }: { intro: ReactNode }) {
     setQrOpen(false);
     setDragging(false);
     setSnapshot(emptySnapshot);
-    sessionRef.current = startSending(newSource, roomId, linkKey.key, setSnapshot);
+    const check = humanRef.current?.take() ?? Promise.reject(new Error("Check not ready"));
+    sessionRef.current = startSending(newSource, roomId, linkKey.key, check, setSnapshot);
     QRCode.toString(newLink, {
       type: "svg",
       margin: 0,
@@ -256,10 +270,17 @@ export function Sender({ intro }: { intro: ReactNode }) {
     );
   } else if (linkDead) {
     const limited = !snapshot.locked && snapshot.error === "rate-limited";
+    const unchecked = !snapshot.locked && snapshot.error === "check-failed";
     stage = {
       kind: "error",
-      message: snapshot.locked ? "Link locked" : limited ? "Too many new links" : "Link stopped working",
-      action: limited ? "Try again" : "New link",
+      message: snapshot.locked
+        ? "Link locked"
+        : limited
+          ? "Too many new links"
+          : unchecked
+            ? "Check failed"
+            : "Link stopped working",
+      action: limited || unchecked ? "Try again" : "New link",
     };
     caption = (
       <p className={mutedClass}>
@@ -267,7 +288,9 @@ export function Sender({ intro }: { intro: ReactNode }) {
           ? `Someone entered a wrong password ${MAX_PASSWORD_ATTEMPTS} times, so it's locked. Make a new link to carry on.`
           : limited
             ? "Too many links were made from your network. Wait a minute, then try again."
-            : "Make a new link to carry on."}
+            : unchecked
+              ? "Beam checks that a person, not a bot, is making each link. Try again. If it keeps failing, turn off any content blocker for this page."
+              : "Make a new link to carry on."}
       </p>
     );
   } else if (sending.length > 0) {
@@ -317,7 +340,9 @@ export function Sender({ intro }: { intro: ReactNode }) {
   const heading =
     stage.kind === "error" && !snapshot.locked && snapshot.error === "rate-limited"
       ? "Try again in a minute"
-      : HEADINGS[stage.kind];
+      : stage.kind === "error" && !snapshot.locked && snapshot.error === "check-failed"
+        ? "Couldn't make your link"
+        : HEADINGS[stage.kind];
   const qrSvg = !linkDead && qr?.link === link ? qr.svg : null;
 
   return (
@@ -356,6 +381,7 @@ export function Sender({ intro }: { intro: ReactNode }) {
               {notice}
             </p>
           )}
+          <div ref={checkRef} className="empty:hidden" />
         </div>
       </section>
 

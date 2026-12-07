@@ -12,6 +12,8 @@ const TURN_TIMEOUT_MS = 4000;
 const TURN_BUDGET_SHARE = 0.8;
 const TURN_USAGE_CACHE_MS = 5 * 60 * 1000;
 const TURN_REGION_HEADER = "Beam-Turn-Region";
+const CHECK_TIMEOUT_MS = 5000;
+const MAX_CHECK_LENGTH = 2048;
 const TURN_REGIONS = [
   { slug: "us-west", lat: 45.51, lon: -122.55 },
   { slug: "eu-central", lat: 49.01, lon: 8.4 },
@@ -20,6 +22,7 @@ const RELAYED_TYPES = new Set(["description", "candidate"]);
 
 const CLOSE = {
   replaced: [4000, "Replaced by a newer connection"],
+  checkFailed: [4401, "Browser check failed"],
   turnedAway: [4403, "Turned away by the sender"],
   expired: [4404, "Room not found"],
   senderTaken: [4409, "Room already has a sender"],
@@ -64,6 +67,25 @@ async function turnOverBudget(token: string): Promise<boolean> {
     if (!Number.isFinite(used) || !Number.isFinite(limit) || limit <= 0) return false;
     turnUsage = { overBudget: used >= limit * TURN_BUDGET_SHARE, checked: Date.now() };
     return turnUsage.overBudget;
+  } catch {
+    return false;
+  }
+}
+
+async function passesCheck(token: string | null, secret: string | undefined): Promise<boolean> {
+  if (!secret || !token || token.length > MAX_CHECK_LENGTH) return false;
+  try {
+    const body = new FormData();
+    body.append("secret", secret);
+    body.append("response", token);
+    const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      body,
+      signal: AbortSignal.timeout(CHECK_TIMEOUT_MS),
+    });
+    if (!response.ok) return false;
+    const result = await response.json<{ success?: unknown }>();
+    return result.success === true;
   } catch {
     return false;
   }
@@ -129,7 +151,12 @@ export class Room extends DurableObject<Env> {
       if (!TOKEN_PATTERN.test(token)) return new Response("Missing token", { status: 400 });
       const key = await sha256(token);
       if (senderKey && senderKey !== key) return rejectSocket(CLOSE.senderTaken);
-      if (!senderKey) await this.ctx.storage.put("senderKey", key);
+      if (!senderKey) {
+        if (!(await passesCheck(url.searchParams.get("check"), this.env.TURNSTILE_SECRET))) {
+          return rejectSocket(CLOSE.checkFailed);
+        }
+        await this.ctx.storage.put("senderKey", key);
+      }
       for (const previous of this.sockets("sender")) previous.close(...CLOSE.replaced);
     } else {
       if (!senderKey) return rejectSocket(CLOSE.expired);

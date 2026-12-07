@@ -24,6 +24,7 @@ export interface SignalConnection {
 
 export const CLOSE_CODES = {
   replaced: 4000,
+  checkFailed: 4401,
   turnedAway: 4403,
   expired: 4404,
   senderTaken: 4409,
@@ -35,6 +36,7 @@ export const CLOSE_CODES = {
 
 const FINAL_CODES = new Set<number>([
   CLOSE_CODES.replaced,
+  CLOSE_CODES.checkFailed,
   CLOSE_CODES.turnedAway,
   CLOSE_CODES.expired,
   CLOSE_CODES.senderTaken,
@@ -57,7 +59,7 @@ function signalUrl(): string {
 
 export function connectSignal(
   roomId: string,
-  options: { role: Role; token?: string; reconnect: boolean },
+  options: { role: Role; token?: string; check?: Promise<string>; reconnect: boolean },
   handlers: {
     onMessage: (message: IncomingSignal) => void;
     onState: (state: SignalState) => void;
@@ -66,7 +68,7 @@ export function connectSignal(
 ): SignalConnection {
   const params = new URLSearchParams({ role: options.role });
   if (options.token) params.set("token", options.token);
-  const url = `${signalUrl()}/rooms/${roomId}?${params}`;
+  let url = `${signalUrl()}/rooms/${roomId}?${params}`;
 
   let socket: WebSocket | null = null;
   let closedByUs = false;
@@ -132,7 +134,23 @@ export function connectSignal(
   }, PING_INTERVAL_MS);
   window.addEventListener("online", retryNow);
   handlers.onState("connecting");
-  open();
+  if (options.check) {
+    options.check.then(
+      (check) => {
+        if (closedByUs) return;
+        params.set("check", check);
+        url = `${signalUrl()}/rooms/${roomId}?${params}`;
+        open();
+      },
+      () => {
+        if (closedByUs) return;
+        stopTimers();
+        handlers.onClose(CLOSE_CODES.checkFailed);
+      },
+    );
+  } else {
+    open();
+  }
 
   return {
     send(message) {
