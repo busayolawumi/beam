@@ -9,15 +9,24 @@ const SENDER_GRACE_MS = 60_000;
 const TURN_TTL_SECONDS = 12 * 60 * 60;
 const TURN_MIN_REMAINING_MS = 10 * 60 * 60 * 1000;
 const TURN_TIMEOUT_MS = 4000;
-const TURN_BUDGET_SHARE = 0.8;
+const TURN_CAP_GB = 600;
+const TURN_FREE_GB = 1000;
+const TURN_USAGE_DAYS = 31;
 const TURN_USAGE_CACHE_MS = 5 * 60 * 1000;
-const TURN_REGION_HEADER = "Beam-Turn-Region";
+const TURN_USAGE_RETRY_MS = 60 * 1000;
+const TURN_REVOKE_BATCH = 40;
+const TURN_API = "https://rtc.live.cloudflare.com/v1/turn/keys";
+const TURN_USAGE_QUERY = `query TurnUsage($account: string!, $since: Date!) {
+  viewer {
+    accounts(filter: { accountTag: $account }) {
+      callsTurnUsageAdaptiveGroups(limit: 1, filter: { date_geq: $since }) {
+        sum { egressBytes }
+      }
+    }
+  }
+}`;
 const CHECK_TIMEOUT_MS = 5000;
 const MAX_CHECK_LENGTH = 2048;
-const TURN_REGIONS = [
-  { slug: "us-west", lat: 45.51, lon: -122.55 },
-  { slug: "eu-central", lat: 49.01, lon: 8.4 },
-];
 const RELAYED_TYPES = new Set(["description", "candidate"]);
 const STATS_PATH = "/stats";
 const STATS_DEFAULT_DAYS = 30;
@@ -39,74 +48,114 @@ const CLOSE = {
 } as const;
 
 type Role = "sender" | "receiver";
-type SocketInfo = { role: Role; id: string; messages: number; region?: string | null; counted?: boolean };
+type SocketInfo = { role: Role; id: string; messages: number; counted?: boolean };
 type StatsEvent = "link" | "join" | "direct" | "relay" | "failed" | "dropped";
-type TurnixUsage = { usedGb: number; limitGb: number };
+type TurnKey = { id: string; secret: string };
 type IceServer = { urls: string | string[]; username?: string; credential?: string };
 type CloseReason = (typeof CLOSE)[keyof typeof CLOSE];
 
-function nearestTurnRegion(cf: IncomingRequestCfProperties | undefined): string | null {
-  const lat = Number(cf?.latitude);
-  const lon = Number(cf?.longitude);
-  if (!cf?.latitude || !cf?.longitude || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-  const distance = (region: (typeof TURN_REGIONS)[number]) => {
-    const toRad = Math.PI / 180;
-    const dLat = (region.lat - lat) * toRad;
-    const dLon = (region.lon - lon) * toRad;
-    const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat * toRad) * Math.cos(region.lat * toRad) * Math.sin(dLon / 2) ** 2;
-    return Math.asin(Math.sqrt(a));
-  };
-  return TURN_REGIONS.reduce((best, region) => (distance(region) < distance(best) ? region : best)).slug;
+function turnKey(env: Env): TurnKey | null {
+  return env.TURN_KEY_ID && env.TURN_KEY_SECRET ? { id: env.TURN_KEY_ID, secret: env.TURN_KEY_SECRET } : null;
 }
 
-let turnUsage: { overBudget: boolean; checked: number } | null = null;
-
-async function turnixUsage(token: string): Promise<TurnixUsage | null> {
+async function turnUsageGb(env: Env): Promise<number | null> {
+  const { TURN_ACCOUNT_ID, TURN_ANALYTICS_TOKEN } = env;
+  if (!TURN_ACCOUNT_ID || !TURN_ANALYTICS_TOKEN) return null;
   try {
-    const response = await fetch("https://turnix.io/api/v1/usage/current", {
-      headers: { Authorization: `Bearer ${token}` },
+    const response = await fetch("https://api.cloudflare.com/client/v4/graphql", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${TURN_ANALYTICS_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: TURN_USAGE_QUERY,
+        variables: { account: TURN_ACCOUNT_ID, since: utcDay(Date.now() - TURN_USAGE_DAYS * DAY_MS) },
+      }),
       signal: AbortSignal.timeout(TURN_TIMEOUT_MS),
     });
     if (!response.ok) return null;
-    const data = await response.json<Record<string, unknown>>();
-    const usedGb = Number(data.current_period_usage_gb);
-    const limitGb = Number(data.limit_before_overage_gb ?? data.limit_before_avarage_gb);
-    if (!Number.isFinite(usedGb) || !Number.isFinite(limitGb) || limitGb <= 0) return null;
-    return { usedGb, limitGb };
+    const data = await response.json<{
+      data?: { viewer?: { accounts?: { callsTurnUsageAdaptiveGroups?: { sum?: { egressBytes?: unknown } }[] }[] } };
+      errors?: unknown;
+    }>();
+    if (Array.isArray(data.errors) && data.errors.length > 0) return null;
+    const accounts = data.data?.viewer?.accounts;
+    const groups = accounts?.length === 1 ? accounts[0].callsTurnUsageAdaptiveGroups : undefined;
+    if (!Array.isArray(groups)) return null;
+    const bytes = groups.reduce((sum, group) => sum + Number(group.sum?.egressBytes ?? 0), 0);
+    return Number.isFinite(bytes) && bytes >= 0 ? bytes / 1e9 : null;
   } catch {
     return null;
   }
 }
 
-async function turnOverBudget(token: string): Promise<boolean> {
-  if (turnUsage && Date.now() - turnUsage.checked < TURN_USAGE_CACHE_MS) return turnUsage.overBudget;
-  const usage = await turnixUsage(token);
-  if (!usage) return false;
-  turnUsage = { overBudget: usage.usedGb >= usage.limitGb * TURN_BUDGET_SHARE, checked: Date.now() };
-  return turnUsage.overBudget;
+let turnUsage: { usedGb: number | null; checked: number } | null = null;
+
+async function checkTurnUsage(env: Env): Promise<number | null> {
+  const usedGb = await turnUsageGb(env);
+  turnUsage = { usedGb, checked: Date.now() };
+  return usedGb;
+}
+
+async function turnAllowed(env: Env): Promise<boolean> {
+  const maxAge = turnUsage?.usedGb === null ? TURN_USAGE_RETRY_MS : TURN_USAGE_CACHE_MS;
+  const usedGb = turnUsage && Date.now() - turnUsage.checked < maxAge ? turnUsage.usedGb : await checkTurnUsage(env);
+  return usedGb !== null && usedGb < TURN_CAP_GB;
+}
+
+async function revokeTurn(key: TurnKey, username: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${TURN_API}/${key.id}/credentials/${encodeURIComponent(username)}/revoke`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key.secret}` },
+      signal: AbortSignal.timeout(TURN_TIMEOUT_MS),
+    });
+    return response.ok || response.status === 404;
+  } catch {
+    return false;
+  }
+}
+
+async function enforceTurnCap(env: Env): Promise<void> {
+  const key = turnKey(env);
+  if (!key) return;
+  await ensureTables(env.STATS);
+  await env.STATS.prepare("DELETE FROM turn_credentials WHERE expires <= ?1").bind(Date.now()).run();
+  const usedGb = await checkTurnUsage(env);
+  if (usedGb === null || usedGb < TURN_CAP_GB) return;
+  const { results } = await env.STATS.prepare("SELECT username FROM turn_credentials LIMIT ?1")
+    .bind(TURN_REVOKE_BATCH)
+    .all<{ username: string }>();
+  for (const { username } of results) {
+    if (await revokeTurn(key, username)) {
+      await env.STATS.prepare("DELETE FROM turn_credentials WHERE username = ?1").bind(username).run();
+    }
+  }
 }
 
 function utcDay(time: number): string {
   return new Date(time).toISOString().slice(0, 10);
 }
 
-let statsTable: Promise<unknown> | null = null;
+let tables: Promise<unknown> | null = null;
 
-function ensureStatsTable(db: D1Database): Promise<unknown> {
-  statsTable ??= db
-    .prepare(
-      "CREATE TABLE IF NOT EXISTS daily (day TEXT NOT NULL, event TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, event)) WITHOUT ROWID",
-    )
-    .run()
+function ensureTables(db: D1Database): Promise<unknown> {
+  tables ??= db
+    .batch([
+      db.prepare(
+        "CREATE TABLE IF NOT EXISTS daily (day TEXT NOT NULL, event TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, event)) WITHOUT ROWID",
+      ),
+      db.prepare(
+        "CREATE TABLE IF NOT EXISTS turn_credentials (username TEXT PRIMARY KEY, expires INTEGER NOT NULL) WITHOUT ROWID",
+      ),
+    ])
     .catch((error: unknown) => {
-      statsTable = null;
+      tables = null;
       throw error;
     });
-  return statsTable;
+  return tables;
 }
 
 function record(db: D1Database, event: StatsEvent): Promise<unknown> {
-  return ensureStatsTable(db)
+  return ensureTables(db)
     .then(() =>
       db
         .prepare(
@@ -162,8 +211,8 @@ async function serveStats(request: Request, env: Env): Promise<Response> {
     : STATS_DEFAULT_DAYS;
   const now = Date.now();
   const since = utcDay(now - (days - 1) * DAY_MS);
-  const [rows, turn] = await Promise.all([
-    ensureStatsTable(env.STATS)
+  const [rows, usedGb] = await Promise.all([
+    ensureTables(env.STATS)
       .then(() =>
         env.STATS.prepare("SELECT day, event, count FROM daily WHERE day >= ?1 ORDER BY day")
           .bind(since)
@@ -171,9 +220,10 @@ async function serveStats(request: Request, env: Env): Promise<Response> {
       )
       .then(({ results }) => results)
       .catch(() => null),
-    env.TURNIX_API_TOKEN ? turnixUsage(env.TURNIX_API_TOKEN) : null,
+    turnKey(env) ? checkTurnUsage(env) : null,
   ]);
   if (!rows) return new Response("Stats unavailable", { status: 503, headers });
+  const turn = usedGb === null ? null : { usedGb, capGb: TURN_CAP_GB, freeGb: TURN_FREE_GB, days: TURN_USAGE_DAYS };
   return Response.json({ since, today: utcDay(now), rows, turn }, { headers });
 }
 
@@ -196,9 +246,12 @@ async function passesCheck(token: string | null, secret: string | undefined): Pr
   }
 }
 
-function withoutDtls(server: IceServer): IceServer {
+function forBrowsers(server: IceServer): IceServer {
   const urls = typeof server.urls === "string" ? [server.urls] : server.urls;
-  return { ...server, urls: urls.filter((url) => !(url.startsWith("turns:") && url.includes("transport=udp"))) };
+  return {
+    ...server,
+    urls: urls.filter((url) => !/:53(\?|$)/.test(url) && !(url.startsWith("turns:") && url.includes("transport=udp"))),
+  };
 }
 
 function isRole(value: string | null): value is Role {
@@ -272,8 +325,7 @@ export class Room extends DurableObject<Env> {
     const id = role === "sender" ? "sender" : crypto.randomUUID();
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server, [role]);
-    const region = request.headers.get(TURN_REGION_HEADER);
-    server.serializeAttachment({ role, id, messages: 0, region } satisfies SocketInfo);
+    server.serializeAttachment({ role, id, messages: 0 } satisfies SocketInfo);
     this.ctx.waitUntil(this.welcome(server, role, id));
     if (role === "receiver") this.count("join");
 
@@ -357,34 +409,44 @@ export class Room extends DurableObject<Env> {
     if (this.turn && this.turn.expires - Date.now() > TURN_MIN_REMAINING_MS) {
       return Promise.resolve(this.turn.servers);
     }
-    const sender = this.sockets("sender")[0];
-    const region = (sender && this.info(sender)?.region) ?? null;
-    this.turnRequest ??= this.fetchTurn(region).finally(() => {
+    this.turnRequest ??= this.fetchTurn().finally(() => {
       this.turnRequest = null;
     });
     return this.turnRequest;
   }
 
-  private async fetchTurn(region: string | null): Promise<IceServer[]> {
-    const { TURNIX_API_TOKEN } = this.env;
-    if (!TURNIX_API_TOKEN || (await turnOverBudget(TURNIX_API_TOKEN))) return [];
+  private async fetchTurn(): Promise<IceServer[]> {
+    const key = turnKey(this.env);
+    if (!key || !(await turnAllowed(this.env))) return [];
     try {
-      const response = await fetch("https://turnix.io/api/v1/credentials/ice", {
+      const response = await fetch(`${TURN_API}/${key.id}/credentials/generate-ice-servers`, {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${TURNIX_API_TOKEN}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ ttl: TURN_TTL_SECONDS, ...(region && { preferred_region: region }) }),
+        headers: { Authorization: `Bearer ${key.secret}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
         signal: AbortSignal.timeout(TURN_TIMEOUT_MS),
       });
       if (!response.ok) return [];
-      const data = await response.json<{ iceServers?: unknown; expiresAt?: unknown }>();
+      const data = await response.json<{ iceServers?: unknown }>();
       const servers = Array.isArray(data.iceServers)
-        ? data.iceServers.filter(isIceServer).map(withoutDtls).filter((server) => server.urls.length > 0)
+        ? data.iceServers.filter(isIceServer).map(forBrowsers).filter((server) => server.urls.length > 0)
         : [];
-      const expiresAt = typeof data.expiresAt === "string" ? Date.parse(data.expiresAt) : NaN;
-      this.turn = { servers, expires: Number.isNaN(expiresAt) ? Date.now() + TURN_TTL_SECONDS * 1000 : expiresAt };
+      const expires = Date.now() + TURN_TTL_SECONDS * 1000;
+      const usernames = [...new Set(servers.flatMap((server) => server.username ?? []))];
+      try {
+        await ensureTables(this.env.STATS);
+        await this.env.STATS.batch(
+          usernames.map((username) =>
+            this.env.STATS.prepare("INSERT OR REPLACE INTO turn_credentials (username, expires) VALUES (?1, ?2)").bind(
+              username,
+              expires,
+            ),
+          ),
+        );
+      } catch {
+        await Promise.all(usernames.map((username) => revokeTurn(key, username)));
+        return [];
+      }
+      this.turn = { servers, expires };
       return servers;
     } catch {
       return [];
@@ -442,10 +504,9 @@ export default {
     const { success } = await limiter.limit({ key: ip });
     if (!success) return rejectSocket(CLOSE.rateLimited);
 
-    const forwarded = new Request(request);
-    forwarded.headers.delete(TURN_REGION_HEADER);
-    const region = nearestTurnRegion(request.cf);
-    if (region) forwarded.headers.set(TURN_REGION_HEADER, region);
-    return env.ROOMS.getByName(roomId).fetch(forwarded);
+    return env.ROOMS.getByName(roomId).fetch(request);
+  },
+  async scheduled(_controller, env, ctx) {
+    ctx.waitUntil(enforceTurnCap(env));
   },
 } satisfies ExportedHandler<Env>;

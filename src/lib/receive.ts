@@ -193,6 +193,12 @@ export function startReceiving(
         end({ state: "locked" });
       } else if (denial.reason === "removed") {
         end({ state: "removed" });
+      } else if (denial.reason === "relay") {
+        end({
+          state: "error",
+          message:
+            "Your device and the sender's can't connect directly, and files over 2 GB are too big to send through the relay. Try another network, like Wi-Fi instead of mobile data.",
+        });
       } else {
         end({ state: "error", message: LINK_MISMATCH });
       }

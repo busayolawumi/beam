@@ -15,7 +15,7 @@ type StatsReply = {
   since: string;
   today: string;
   rows: { day: string; event: string; count: number }[];
-  turn: { usedGb: number; limitGb: number } | null;
+  turn: { usedGb: number; capGb: number; freeGb: number; days: number } | null;
 };
 
 const card = "rounded-2xl border border-zinc-200 bg-white p-4 sm:p-5 dark:border-zinc-800 dark:bg-zinc-900";
@@ -439,29 +439,31 @@ function RelayUsage({ turn }: { turn: StatsReply["turn"] }) {
   if (!turn) {
     return (
       <section className={`${card} flex flex-col gap-1`}>
-        <h2 className="font-semibold">Relay data this month</h2>
-        <p className={`text-sm ${muted}`}>Couldn&apos;t read the usage from Turnix right now.</p>
+        <h2 className="font-semibold">Relay data</h2>
+        <p className={`text-sm ${muted}`}>
+          Couldn&apos;t read the usage from Cloudflare right now. Beam hands out no relay access until it can.
+        </p>
       </section>
     );
   }
-  const share = Math.min(turn.usedGb / turn.limitGb, 1);
+  const share = Math.min(turn.usedGb / turn.capGb, 1);
   const gb = (value: number) => `${value.toLocaleString("en", { maximumFractionDigits: 2 })} GB`;
   return (
     <section className={`${card} flex flex-col gap-3`}>
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <h2 className="font-semibold">Relay data this month</h2>
+        <h2 className="font-semibold">Relay data, last {turn.days} days</h2>
         <p className="text-sm">
           <span className="font-semibold">{gb(turn.usedGb)}</span>
-          <span className={muted}> of {gb(turn.limitGb)}</span>
+          <span className={muted}> of {gb(turn.capGb)}</span>
         </p>
       </div>
       <div
         role="meter"
-        aria-label="Relay data used this month"
+        aria-label={`Relay data used in the last ${turn.days} days`}
         aria-valuemin={0}
-        aria-valuemax={turn.limitGb}
+        aria-valuemax={turn.capGb}
         aria-valuenow={turn.usedGb}
-        aria-valuetext={`${gb(turn.usedGb)} of ${gb(turn.limitGb)}`}
+        aria-valuetext={`${gb(turn.usedGb)} of ${gb(turn.capGb)}`}
         className="h-2 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800"
       >
         {share > 0 && (
@@ -472,7 +474,8 @@ function RelayUsage({ turn }: { turn: StatsReply["turn"] }) {
         )}
       </div>
       <p className={`text-[13px] ${muted}`}>
-        From Turnix, for its current billing period. Beam stops handing out new relay access at 80%.
+        From Cloudflare, an estimate. Cloudflare&apos;s free allowance is {gb(turn.freeGb)} a month. At {gb(turn.capGb)}{" "}
+        Beam stops handing out relay access and cancels what it already gave out.
       </p>
     </section>
   );

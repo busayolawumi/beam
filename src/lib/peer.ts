@@ -90,11 +90,23 @@ export function watchConnection(
     timer = null;
   };
 
+  let iceTransport: RTCIceTransport | null = null;
+  const onPairChange = () => {
+    if (peer.connectionState !== "connected") return;
+    connectionRoute(peer)
+      .then(handlers.onConnected)
+      .catch(() => {});
+  };
+
   const onChange = () => {
     const state = peer.connectionState;
     if (state === "connected") {
       connected = true;
       clear();
+      if (!iceTransport) {
+        iceTransport = peer.sctp?.transport?.iceTransport ?? null;
+        iceTransport?.addEventListener("selectedcandidatepairchange", onPairChange);
+      }
       connectionRoute(peer)
         .then(handlers.onConnected)
         .catch(() => handlers.onConnected(null));
@@ -118,5 +130,6 @@ export function watchConnection(
   return () => {
     clear();
     peer.removeEventListener("connectionstatechange", onChange);
+    iceTransport?.removeEventListener("selectedcandidatepairchange", onPairChange);
   };
 }

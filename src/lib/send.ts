@@ -10,7 +10,7 @@ import {
 } from "./auth";
 import type { Device } from "./device";
 import { randomId } from "./files";
-import { applySignal, createPeerConnection, type Route, sendOffer, watchConnection } from "./peer";
+import { applySignal, connectionRoute, createPeerConnection, type Route, sendOffer, watchConnection } from "./peer";
 import type { PickedFile } from "./pick";
 import { createProgressReporter, type TransferProgress } from "./progress";
 import {
@@ -31,6 +31,7 @@ const HIGH_WATER_MARK = 1024 * 1024;
 const LOW_WATER_MARK = 256 * 1024;
 const TURN_AWAY_DELAY_MS = 1000;
 const REMOVE_FLUSH_MS = 15_000;
+const RELAY_LIMIT_BYTES = 2 * 1024 ** 3;
 
 export type ReceiverStatus =
   | { state: "connecting" }
@@ -179,6 +180,19 @@ export function startSending(
     flushed(receiver.channel, REMOVE_FLUSH_MS).then(() => setTimeout(close, TURN_AWAY_DELAY_MS));
   };
 
+  const refuseRelay = (receiver: Receiver) => {
+    sendMessage(receiver.channel, { type: "denied", reason: "relay" });
+    receiver.stopWatching();
+    update(receiver, {
+      unstable: false,
+      status: {
+        state: "failed",
+        message: "Your device and theirs can't connect directly, and files over 2 GB are too big to send through the relay. They could try another network.",
+      },
+    });
+    flushed(receiver.channel, REMOVE_FLUSH_MS).then(() => setTimeout(() => receiver.peer.close(), TURN_AWAY_DELAY_MS));
+  };
+
   const lock = () => {
     locked = true;
     for (const receiver of receivers.values()) {
@@ -217,6 +231,15 @@ export function startSending(
           });
           emit();
         }
+        return;
+      }
+    }
+
+    if (totalSize > RELAY_LIMIT_BYTES) {
+      const route = (await connectionRoute(receiver.peer).catch(() => null)) ?? receiver.route;
+      if (!isCurrent()) return;
+      if (route === "relay") {
+        refuseRelay(receiver);
         return;
       }
     }
@@ -331,8 +354,13 @@ export function startSending(
           });
       } else if (message?.type === "received" && sentHash) {
         if (message.verified) hash = sentHash;
-        reportOutcome(receiver, receiver.route ?? "direct");
         update(receiver, { unstable: false, status: { state: "delivered", verified: message.verified } });
+        connectionRoute(peer)
+          .catch(() => null)
+          .then((route) => {
+            if (route) update(receiver, { route });
+            reportOutcome(receiver, route ?? receiver.route ?? "direct");
+          });
       }
     });
 

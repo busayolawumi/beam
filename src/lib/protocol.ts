@@ -13,7 +13,7 @@ const FILE_BATCH_JSON_BYTES = 12 * 1024;
 export type FileEntry = { path: string; size: number; mime: string; modified: number };
 
 export type Denial =
-  | { type: "denied"; reason: "link" | "locked" | "removed" }
+  | { type: "denied"; reason: "link" | "locked" | "removed" | "relay" }
   | { type: "denied"; reason: "password"; attemptsLeft: number };
 
 export type ChannelMessage =
@@ -70,7 +70,12 @@ export function parseChannelMessage(data: string): ChannelMessage | null {
     case "accepted":
       return isProof(message.key) ? { type: "accepted", key: message.key } : null;
     case "denied":
-      if (message.reason === "link" || message.reason === "locked" || message.reason === "removed") {
+      if (
+        message.reason === "link" ||
+        message.reason === "locked" ||
+        message.reason === "removed" ||
+        message.reason === "relay"
+      ) {
         return { type: "denied", reason: message.reason };
       }
       return message.reason === "password" && Number.isSafeInteger(message.attemptsLeft) && message.attemptsLeft >= 0
