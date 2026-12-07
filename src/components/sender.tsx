@@ -13,6 +13,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { MAX_PASSWORD_ATTEMPTS, newLinkKey } from "@/lib/auth";
+import { deviceLabel } from "@/lib/device";
 import { formatBytes, formatDuration, percentOf, randomId } from "@/lib/files";
 import { fromDataTransfer, fromFileList, type PickedFile, titleFor, TooManyFilesError } from "@/lib/pick";
 import type { TransferProgress } from "@/lib/progress";
@@ -438,7 +439,12 @@ export function Sender({ intro }: { intro: ReactNode }) {
             {snapshot.receivers.length > 0 && (
               <ul className="flex flex-col gap-4">
                 {snapshot.receivers.map((receiver) => (
-                  <ReceiverRow key={receiver.id} receiver={receiver} password={snapshot.password} />
+                  <ReceiverRow
+                    key={receiver.id}
+                    receiver={receiver}
+                    password={snapshot.password}
+                    onRemove={() => sessionRef.current?.remove(receiver.id)}
+                  />
                 ))}
               </ul>
             )}
@@ -593,11 +599,38 @@ function PasswordSetting({
   );
 }
 
-function ReceiverRow({ receiver, password }: { receiver: ReceiverView; password: boolean }) {
+const REMOVABLE = new Set<ReceiverView["status"]["state"]>(["checking", "ready", "sending"]);
+
+function ReceiverRow({
+  receiver,
+  password,
+  onRemove,
+}: {
+  receiver: ReceiverView;
+  password: boolean;
+  onRemove: () => void;
+}) {
   const { status } = receiver;
+  const name = receiver.number === null ? "New receiver" : `Receiver ${receiver.number}`;
+  const device = deviceLabel(receiver.device);
   return (
     <li className="flex flex-col gap-2 border-t border-zinc-200 pt-4 first:border-t-0 first:pt-0 dark:border-zinc-800">
-      <p className="font-medium">{receiver.number === null ? "New receiver" : `Receiver ${receiver.number}`}</p>
+      <div className="flex items-start justify-between gap-3">
+        <p className="min-w-0 font-medium">
+          {name}
+          {device && <span className="font-normal text-zinc-600 dark:text-zinc-400"> · {device}</span>}
+        </p>
+        {REMOVABLE.has(status.state) && (
+          <button
+            type="button"
+            onClick={onRemove}
+            aria-label={`Remove ${name}`}
+            className="-my-1.5 shrink-0 rounded-md px-2 py-1.5 text-sm text-zinc-600 underline underline-offset-4 hover:text-foreground dark:text-zinc-400"
+          >
+            Remove
+          </button>
+        )}
+      </div>
       {status.state === "connecting" && <p role="status">Opened the link. Connecting…</p>}
       {status.state === "checking" && (
         <p role="status">

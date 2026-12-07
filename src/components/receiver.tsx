@@ -305,6 +305,16 @@ function ReceiveState({
           <SendYourOwn />
         </Hero>
       );
+    case "removed":
+      return (
+        <Hero title="You were removed">
+          <p role="status" className={mutedClass}>
+            The sender removed you from this link, so the download stopped. If that seems like a mistake, ask them
+            about it.
+          </p>
+          <SendYourOwn />
+        </Hero>
+      );
     case "locked":
       return (
         <Hero title="Link locked">

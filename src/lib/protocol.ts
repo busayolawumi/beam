@@ -1,3 +1,5 @@
+import { type Device, parseDevice } from "./device";
+
 export const SMALL_CHUNK_BYTES = 16 * 1024;
 export const LARGE_CHUNK_BYTES = 64 * 1024;
 export const ACK_EVERY_BYTES = 1024 * 1024;
@@ -11,12 +13,12 @@ const FILE_BATCH_JSON_BYTES = 12 * 1024;
 export type FileEntry = { path: string; size: number; mime: string; modified: number };
 
 export type Denial =
-  | { type: "denied"; reason: "link" | "locked" }
+  | { type: "denied"; reason: "link" | "locked" | "removed" }
   | { type: "denied"; reason: "password"; attemptsLeft: number };
 
 export type ChannelMessage =
   | { type: "hello"; password: boolean }
-  | { type: "proof"; key: string; password?: string }
+  | { type: "proof"; key: string; password?: string; device?: Device }
   | { type: "accepted"; key: string }
   | Denial
   | { type: "meta"; title: string; count: number; totalSize: number }
@@ -59,14 +61,18 @@ export function parseChannelMessage(data: string): ChannelMessage | null {
   switch (message?.type) {
     case "hello":
       return typeof message.password === "boolean" ? { type: "hello", password: message.password } : null;
-    case "proof":
+    case "proof": {
       if (!isProof(message.key)) return null;
-      if (message.password === undefined) return { type: "proof", key: message.key };
-      return isProof(message.password) ? { type: "proof", key: message.key, password: message.password } : null;
+      const device = parseDevice(message.device) ?? undefined;
+      if (message.password === undefined) return { type: "proof", key: message.key, device };
+      return isProof(message.password) ? { type: "proof", key: message.key, password: message.password, device } : null;
+    }
     case "accepted":
       return isProof(message.key) ? { type: "accepted", key: message.key } : null;
     case "denied":
-      if (message.reason === "link" || message.reason === "locked") return { type: "denied", reason: message.reason };
+      if (message.reason === "link" || message.reason === "locked" || message.reason === "removed") {
+        return { type: "denied", reason: message.reason };
+      }
       return message.reason === "password" && Number.isSafeInteger(message.attemptsLeft) && message.attemptsLeft >= 0
         ? { type: "denied", reason: "password", attemptsLeft: message.attemptsLeft }
         : null;

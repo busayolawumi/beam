@@ -1,5 +1,6 @@
 import { createSHA256, type IHasher } from "hash-wasm";
 import { checkProof, derivePasswordKey, importLinkKey, type LinkKey, prove, transcriptOf } from "./auth";
+import { detectDevice } from "./device";
 import { applySignal, createPeerConnection, type Route, watchConnection } from "./peer";
 import { createProgressReporter, type TransferProgress } from "./progress";
 import {
@@ -33,6 +34,7 @@ export type ReceiveStatus =
   | { state: "expired" }
   | { state: "sender-left" }
   | { state: "locked" }
+  | { state: "removed" }
   | { state: "error"; message: string };
 
 export type ReceiveSnapshot = { status: ReceiveStatus; route: Route | null; unstable: boolean };
@@ -61,6 +63,7 @@ export function startReceiving(
 ): ReceiveSession {
   let stopped = false;
   let done = false;
+  let admitted = false;
   let status: ReceiveStatus = { state: "connecting" };
   let route: Route | null = null;
   let unstable = false;
@@ -137,7 +140,11 @@ export function startReceiving(
     const sendProof = async (password: string | null) => {
       const transcript = transcriptOf(current, "receiver");
       if (!transcript) throw new Error("Connection details missing");
-      const message: ChannelMessage = { type: "proof", key: await prove(await linkCryptoKey, "receiver", transcript) };
+      const message: ChannelMessage = {
+        type: "proof",
+        key: await prove(await linkCryptoKey, "receiver", transcript),
+        device: detectDevice(),
+      };
       if (password !== null) {
         message.password = await prove(await derivePasswordKey(linkKey, password), "password", transcript);
       }
@@ -170,6 +177,7 @@ export function startReceiving(
         return;
       }
       verified = true;
+      admitted = true;
       if (status.state === "password") setStatus({ state: "connecting" });
     };
 
@@ -183,6 +191,8 @@ export function startReceiving(
         });
       } else if (denial.reason === "locked") {
         end({ state: "locked" });
+      } else if (denial.reason === "removed") {
+        end({ state: "removed" });
       } else {
         end({ state: "error", message: LINK_MISMATCH });
       }
@@ -195,6 +205,10 @@ export function startReceiving(
         if (message.type === "hello") await onHello(message.password);
         else if (message.type === "accepted") await onAccepted(message.key);
         else if (message.type === "denied") onDenied(message);
+        return;
+      }
+      if (message.type === "denied" && message.reason === "removed") {
+        end({ state: "removed" });
         return;
       }
       if (message.type === "meta" && !starting) {
@@ -390,7 +404,9 @@ export function startReceiving(
         if (peer?.connectionState === "connected" && isActive()) return;
         closePeer();
         if (code === CLOSE_CODES.expired) setStatus({ state: "expired" });
-        else if (code === CLOSE_CODES.turnedAway) setStatus({ state: "error", message: LINK_MISMATCH });
+        else if (code === CLOSE_CODES.turnedAway) {
+          setStatus(admitted ? { state: "removed" } : { state: "error", message: LINK_MISMATCH });
+        }
         else if (code === CLOSE_CODES.senderLeft) setStatus({ state: "sender-left" });
         else if (code === CLOSE_CODES.full) {
           setStatus({ state: "error", message: "Five people are already downloading from this link. Try again in a bit." });

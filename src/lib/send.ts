@@ -8,6 +8,7 @@ import {
   prove,
   transcriptOf,
 } from "./auth";
+import type { Device } from "./device";
 import { randomId } from "./files";
 import { applySignal, createPeerConnection, type Route, sendOffer, watchConnection } from "./peer";
 import type { PickedFile } from "./pick";
@@ -29,6 +30,7 @@ const READ_BLOCK_BYTES = 1024 * 1024;
 const HIGH_WATER_MARK = 1024 * 1024;
 const LOW_WATER_MARK = 256 * 1024;
 const TURN_AWAY_DELAY_MS = 1000;
+const REMOVE_FLUSH_MS = 15_000;
 
 export type ReceiverStatus =
   | { state: "connecting" }
@@ -41,6 +43,7 @@ export type ReceiverStatus =
 export type ReceiverView = {
   id: string;
   number: number | null;
+  device: Device | null;
   route: Route | null;
   unstable: boolean;
   status: ReceiverStatus;
@@ -60,6 +63,7 @@ export type SendSource = { title: string; files: PickedFile[] };
 
 export interface SendSession {
   setPassword(password: string | null): void;
+  remove(id: string): void;
   stop(): void;
 }
 
@@ -69,6 +73,7 @@ type Receiver = ReceiverView & {
   connection: string;
   restarted: boolean;
   verified: boolean;
+  removed: boolean;
   stopWatching: () => void;
 };
 
@@ -111,9 +116,10 @@ export function startSending(
       password: passwordKey !== null,
       wrongPasswords,
       locked,
-      receivers: Array.from(receivers.values(), ({ id, number, route, unstable, status }) => ({
+      receivers: Array.from(receivers.values(), ({ id, number, device, route, unstable, status }) => ({
         id,
         number,
+        device,
         route,
         unstable,
         status,
@@ -153,6 +159,24 @@ export function startSending(
       signal.send({ type: "kick", to: receiver.id });
       remove(receiver);
     }, TURN_AWAY_DELAY_MS);
+  };
+
+  const kickOut = (receiver: Receiver) => {
+    if (receivers.get(receiver.id) !== receiver) return;
+    receiver.removed = true;
+    receiver.stopWatching();
+    receivers.delete(receiver.id);
+    emit();
+    const close = () => {
+      signal.send({ type: "kick", to: receiver.id });
+      disconnect(receiver);
+    };
+    if (receiver.channel.readyState !== "open") {
+      close();
+      return;
+    }
+    sendMessage(receiver.channel, { type: "denied", reason: "removed" });
+    flushed(receiver.channel, REMOVE_FLUSH_MS).then(() => setTimeout(close, TURN_AWAY_DELAY_MS));
   };
 
   const lock = () => {
@@ -221,6 +245,7 @@ export function startSending(
     const receiver: Receiver = {
       id,
       number: existing?.number ?? null,
+      device: existing?.device ?? null,
       route: null,
       unstable: false,
       status: { state: "connecting" },
@@ -229,6 +254,7 @@ export function startSending(
       connection,
       restarted: false,
       verified: false,
+      removed: false,
       stopWatching: () => {},
     };
     receivers.set(id, receiver);
@@ -276,6 +302,7 @@ export function startSending(
       if (receivers.get(id) !== receiver || typeof data !== "string") return;
       const message = parseChannelMessage(data);
       if (message?.type === "proof") {
+        if (message.device && !receiver.device) update(receiver, { device: message.device });
         if (receiver.verified || checking) return;
         checking = true;
         accept(receiver, message)
@@ -293,12 +320,12 @@ export function startSending(
         const report = createProgressReporter(totalSize, (progress) =>
           update(receiver, { status: { state: "sending", progress } }),
         );
-        sendFiles(channel, source.files, chunkSize(peer), acks, report)
+        sendFiles(channel, source.files, chunkSize(peer), acks, report, () => receiver.removed)
           .then((result) => {
             sentHash = result;
           })
           .catch(() => {
-            if (receiver.status.state !== "sending") return;
+            if (receiver.removed || receiver.status.state !== "sending") return;
             reportOutcome(receiver, "dropped");
             fail(receiver, "The transfer was interrupted.");
           });
@@ -369,6 +396,10 @@ export function startSending(
       passwordKey = password ? derivePasswordKey(linkKey, password) : null;
       emit();
     },
+    remove(id) {
+      const receiver = receivers.get(id);
+      if (receiver) kickOut(receiver);
+    },
     stop() {
       stopped = true;
       for (const receiver of receivers.values()) disconnect(receiver);
@@ -388,6 +419,7 @@ async function sendFiles(
   chunkBytes: number,
   acks: AckTracker,
   report: (sent: number) => void,
+  cancelled: () => boolean,
 ): Promise<string> {
   const hasher = await createSHA256();
   hasher.init();
@@ -403,6 +435,7 @@ async function sendFiles(
       for (let start = 0; start < block.byteLength; start += chunkBytes) {
         if (channel.bufferedAmount > HIGH_WATER_MARK) await drained(channel);
         await acks.waitForRoom(sent);
+        if (cancelled()) throw new Error("Removed");
         const chunk = block.subarray(start, start + chunkBytes);
         channel.send(chunk);
         sent += chunk.byteLength;
@@ -414,6 +447,17 @@ async function sendFiles(
   const hash = hasher.digest("hex");
   sendMessage(channel, { type: "end", sha256: hash });
   return hash;
+}
+
+function flushed(channel: RTCDataChannel, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const check = () => {
+      if (channel.bufferedAmount === 0 || channel.readyState !== "open" || Date.now() >= deadline) resolve();
+      else setTimeout(check, 100);
+    };
+    check();
+  });
 }
 
 type AckTracker = ReturnType<typeof createAckTracker>;
