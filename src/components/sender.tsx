@@ -17,7 +17,7 @@ import { formatBytes, formatDuration, percentOf, randomId } from "@/lib/files";
 import { fromDataTransfer, fromFileList, type PickedFile, titleFor, TooManyFilesError } from "@/lib/pick";
 import type { TransferProgress } from "@/lib/progress";
 import { MAX_FILES } from "@/lib/protocol";
-import { createHumanCheck, type HumanCheck } from "@/lib/turnstile";
+import { createHumanCheck, type HumanCheck, preloadHumanCheck } from "@/lib/turnstile";
 import {
   type ReceiverView,
   type SendSession,
@@ -100,6 +100,7 @@ export function Sender({ intro }: { intro: ReactNode }) {
   const [recopied, setRecopied] = useState<boolean | null>(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [needsTick, setNeedsTick] = useState(false);
   const linkRef = useRef<HTMLInputElement>(null);
   const sessionRef = useRef<SendSession | null>(null);
   const checkRef = useRef<HTMLDivElement>(null);
@@ -109,11 +110,9 @@ export function Sender({ intro }: { intro: ReactNode }) {
   useEffect(() => () => sessionRef.current?.stop(), []);
 
   useEffect(() => {
-    if (!checkRef.current) return;
-    const check = createHumanCheck(checkRef.current);
-    humanRef.current = check;
+    preloadHumanCheck();
     return () => {
-      check.remove();
+      humanRef.current?.remove();
       humanRef.current = null;
     };
   }, []);
@@ -190,6 +189,7 @@ export function Sender({ intro }: { intro: ReactNode }) {
     setQrOpen(false);
     setDragging(false);
     setSnapshot(emptySnapshot);
+    if (!humanRef.current && checkRef.current) humanRef.current = createHumanCheck(checkRef.current, setNeedsTick);
     const check = humanRef.current?.take() ?? Promise.reject(new Error("Check not ready"));
     sessionRef.current = startSending(newSource, roomId, linkKey.key, check, setSnapshot);
     QRCode.toString(newLink, {
@@ -314,7 +314,10 @@ export function Sender({ intro }: { intro: ReactNode }) {
       </p>
     );
   } else if (snapshot.link === "connecting" && snapshot.receivers.length === 0) {
-    stage = { kind: "picked" };
+    stage = { kind: "picked", needsTick };
+    if (needsTick) {
+      caption = <p className={mutedClass}>A quick check that you&apos;re a person. Your link appears once it&apos;s done.</p>;
+    }
   } else {
     const waiting = copied === true || snapshot.receivers.length > 0;
     stage = {
@@ -343,7 +346,9 @@ export function Sender({ intro }: { intro: ReactNode }) {
       ? "Try again in a minute"
       : stage.kind === "error" && !snapshot.locked && snapshot.error === "check-failed"
         ? "Couldn't make your link"
-        : HEADINGS[stage.kind];
+        : stage.kind === "picked" && stage.needsTick
+          ? "One quick check"
+          : HEADINGS[stage.kind];
   const qrSvg = linkReady && qr?.link === link ? qr.svg : null;
 
   return (
@@ -382,7 +387,7 @@ export function Sender({ intro }: { intro: ReactNode }) {
               {notice}
             </p>
           )}
-          <div ref={checkRef} className="empty:hidden" />
+          <div ref={checkRef} className={source ? "empty:hidden" : "hidden"} />
         </div>
       </section>
 

@@ -5,7 +5,7 @@ import { Mark } from "./mark";
 
 export type DropStage =
   | { kind: "idle"; dragging: boolean }
-  | { kind: "picked" }
+  | { kind: "picked"; needsTick: boolean }
   | { kind: "link"; link: string; summary: string; copied: boolean | null; waiting: boolean }
   | { kind: "sending"; percent: number; wide: string; narrow: string }
   | { kind: "done" }
@@ -123,10 +123,22 @@ function PillContent({
     case "picked":
       return (
         <p role="status" className={`flex w-full items-center justify-center gap-3 whitespace-nowrap ${enter}`}>
-          <svg viewBox="0 0 24 24" aria-hidden="true" className="size-5 motion-safe:animate-spin" fill="none">
-            <path d="M12 3a9 9 0 1 1-9 9" stroke="currentColor" strokeOpacity={0.6} strokeWidth={2.2} strokeLinecap="round" />
-          </svg>
-          Making your link…
+          {stage.needsTick ? (
+            <svg viewBox="0 0 24 24" aria-hidden="true" className="size-5" fill="none">
+              <path
+                d="M12 5v13M6.5 12.5 12 18l5.5-5.5"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          ) : (
+            <svg viewBox="0 0 24 24" aria-hidden="true" className="size-5 motion-safe:animate-spin" fill="none">
+              <path d="M12 3a9 9 0 1 1-9 9" stroke="currentColor" strokeOpacity={0.6} strokeWidth={2.2} strokeLinecap="round" />
+            </svg>
+          )}
+          {stage.needsTick ? "Tick the box below" : "Making your link…"}
         </p>
       );
     case "link":

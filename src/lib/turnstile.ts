@@ -11,6 +11,8 @@ type Turnstile = {
       callback: (token: string) => void;
       "expired-callback": () => void;
       "error-callback": () => boolean;
+      "before-interactive-callback": () => void;
+      "after-interactive-callback": () => void;
     },
   ): string;
   reset(widgetId: string): void;
@@ -47,7 +49,11 @@ function loadTurnstile(): Promise<Turnstile> {
   return loading;
 }
 
-export function createHumanCheck(container: HTMLElement): HumanCheck {
+export function preloadHumanCheck() {
+  loadTurnstile().catch(() => {});
+}
+
+export function createHumanCheck(container: HTMLElement, onNeedsTick: (needed: boolean) => void): HumanCheck {
   let turnstile: Turnstile | null = null;
   let widgetId: string | null = null;
   let token: string | null = null;
@@ -86,6 +92,7 @@ export function createHumanCheck(container: HTMLElement): HumanCheck {
           appearance: "interaction-only",
           size: window.innerWidth < 360 ? "compact" : "normal",
           callback(value) {
+            onNeedsTick(false);
             token = value;
             failure = null;
             settle();
@@ -94,8 +101,15 @@ export function createHumanCheck(container: HTMLElement): HumanCheck {
             token = null;
           },
           "error-callback"() {
+            onNeedsTick(false);
             fail(new Error("Turnstile check failed"));
             return false;
+          },
+          "before-interactive-callback"() {
+            onNeedsTick(true);
+          },
+          "after-interactive-callback"() {
+            onNeedsTick(false);
           },
         });
       },
