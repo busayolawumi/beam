@@ -12,7 +12,7 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
-const description = "Send files straight from your browser to someone else's. Nothing is uploaded.";
+const description = "Send files of any size straight from your browser to someone else's. Nothing is uploaded.";
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://beam.bsyo.dev"),

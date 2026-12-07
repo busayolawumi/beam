@@ -370,7 +370,7 @@ export function Sender({ intro }: { intro: ReactNode }) {
           </h1>
           {!source && (
             <p className="max-w-[540px] text-lg leading-relaxed text-zinc-600 sm:text-[19px] dark:text-zinc-400">
-              Send files straight from your browser to theirs. Nothing is uploaded, and nothing is stored.
+              Send files of any size straight from your browser to theirs. Nothing is uploaded, and nothing is stored.
             </p>
           )}
         </div>
