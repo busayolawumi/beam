@@ -14,6 +14,7 @@ import {
 } from "react";
 import { MAX_PASSWORD_ATTEMPTS, newLinkKey } from "@/lib/auth";
 import { deviceLabel } from "@/lib/device";
+import { routeOverride } from "@/lib/peer";
 import { formatBytes, formatDuration, percentOf, randomId } from "@/lib/files";
 import { fromDataTransfer, fromFileList, type PickedFile, titleFor, TooManyFilesError } from "@/lib/pick";
 import type { TransferProgress } from "@/lib/progress";
@@ -180,7 +181,8 @@ export function Sender({ intro }: { intro: ReactNode }) {
     sessionRef.current?.stop();
     const roomId = randomId();
     const linkKey = newLinkKey();
-    const newLink = `${location.origin}/r/${roomId}#${linkKey.text}`;
+    const override = routeOverride();
+    const newLink = `${location.origin}/r/${roomId}${override ? `?${override}` : ""}#${linkKey.text}`;
     const newSource = { title: titleFor(picked), files: picked };
     setSource(newSource);
     setLink(newLink);
