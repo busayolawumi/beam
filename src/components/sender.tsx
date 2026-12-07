@@ -80,7 +80,16 @@ function sendingStage(sending: TransferProgress[]): DropStage {
   };
 }
 
-export function Sender() {
+const HEADINGS: Record<DropStage["kind"], string> = {
+  idle: "Files, beamed.",
+  picked: "Making your link",
+  link: "Your link is ready",
+  sending: "Sending your files",
+  done: "Your files arrived",
+  error: "Make a new link",
+};
+
+export function Sender({ intro }: { intro: ReactNode }) {
   const [source, setSource] = useState<SendSource | null>(null);
   const [link, setLink] = useState("");
   const [qr, setQr] = useState<{ link: string; svg: string } | null>(null);
@@ -305,103 +314,139 @@ export function Sender() {
       );
   }
 
+  const heading =
+    stage.kind === "error" && !snapshot.locked && snapshot.error === "rate-limited"
+      ? "Try again in a minute"
+      : HEADINGS[stage.kind];
+  const qrSvg = !linkDead && qr?.link === link ? qr.svg : null;
+
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col items-center gap-12 sm:gap-16">
       <OfflineBanner />
 
-      <div className="flex flex-col items-start gap-3">
-        <DropButton
-          stage={stage}
-          onChoose={choose}
-          onCopy={copy}
-          onRetry={() => source && start(source.files)}
-          linkRef={linkRef}
-        />
-        {caption}
-      </div>
+      <section className="flex w-full flex-col items-center gap-7 text-center">
+        <div className="flex flex-col items-center gap-4">
+          <h1
+            key={heading}
+            className={`font-semibold tracking-tight text-balance ${
+              source
+                ? "text-3xl motion-safe:animate-beam-in sm:text-[44px] sm:leading-tight"
+                : "text-5xl leading-[1.05] sm:text-[64px]"
+            }`}
+          >
+            {heading}
+          </h1>
+          {!source && (
+            <p className="max-w-[540px] text-lg leading-relaxed text-zinc-600 sm:text-[19px] dark:text-zinc-400">
+              Send files straight from your browser to theirs. Nothing is uploaded, and nothing is stored.
+            </p>
+          )}
+        </div>
+        <div className="flex w-full flex-col items-center gap-3">
+          <DropButton
+            stage={stage}
+            onChoose={choose}
+            onCopy={copy}
+            onRetry={() => source && start(source.files)}
+            linkRef={linkRef}
+          />
+          {caption}
+          {notice && (
+            <p role="status" className={mutedClass}>
+              {notice}
+            </p>
+          )}
+        </div>
+      </section>
 
-      {notice && (
-        <p role="status" className={mutedClass}>
-          {notice}
-        </p>
-      )}
+      {!source && intro}
 
       {source && (
-        <section className="flex flex-col gap-5 rounded-xl border border-zinc-200 p-4 sm:p-5 dark:border-zinc-800">
-          <FileSummary
-            title={source.title}
-            files={source.files.map(({ file, path }) => ({ path, size: file.size }))}
-            totalSize={totalSize}
-          />
+        <section
+          className={`grid w-full max-w-[880px] gap-8 rounded-2xl border border-zinc-200 bg-white p-5 sm:p-7 dark:border-zinc-800 dark:bg-zinc-950 ${
+            qrSvg ? "md:grid-cols-[minmax(0,1fr)_auto]" : ""
+          }`}
+        >
+          <div className="flex min-w-0 flex-col gap-6">
+            <FileSummary
+              title={source.title}
+              files={source.files.map(({ file, path }) => ({ path, size: file.size }))}
+              totalSize={totalSize}
+            />
 
-          {!linkDead && (
-            <div className={`${canShare ? "flex" : "hidden pointer-coarse:flex"} flex-wrap gap-2`}>
-              {canShare && (
-                <button type="button" onClick={share} className={buttonClass}>
-                  Share
+            {!linkDead && (
+              <div className={`${canShare ? "flex" : "hidden pointer-coarse:flex"} flex-wrap gap-2`}>
+                {canShare && (
+                  <button type="button" onClick={share} className={buttonClass}>
+                    Share
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setQrOpen(!qrOpen)}
+                  aria-expanded={qrOpen}
+                  className={`hidden pointer-coarse:inline-block ${buttonClass}`}
+                >
+                  {qrOpen ? "Hide QR code" : "Show QR code"}
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setQrOpen(!qrOpen)}
-                aria-expanded={qrOpen}
-                className={`hidden pointer-coarse:inline-block ${buttonClass}`}
-              >
-                {qrOpen ? "Hide QR code" : "Show QR code"}
-              </button>
-            </div>
-          )}
+              </div>
+            )}
 
-          {!linkDead && qr?.link === link && (
-            <div className={`flex-col items-start gap-2 ${qrOpen ? "flex" : "flex pointer-coarse:hidden"}`}>
+            {!linkDead && (
+              <PasswordSetting
+                key={link}
+                snapshot={snapshot}
+                onChange={(password) => sessionRef.current?.setPassword(password)}
+              />
+            )}
+
+            <LinkState snapshot={snapshot} />
+            {sending.length > 0 && <KeepOpenBanner />}
+
+            {snapshot.receivers.length > 0 && (
+              <ul className="flex flex-col gap-4">
+                {snapshot.receivers.map((receiver) => (
+                  <ReceiverRow key={receiver.id} receiver={receiver} password={snapshot.password} />
+                ))}
+              </ul>
+            )}
+
+            {snapshot.hash && <Fingerprint hash={snapshot.hash} />}
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+              <span>
+                <input id="files" type="file" multiple className="peer sr-only" onChange={choose} />
+                <label htmlFor="files" className={`inline-block ${buttonClass} ${focusFromInput}`}>
+                  Send different files
+                </label>
+              </span>
+              <span className="pointer-coarse:hidden">
+                <input id="folder" type="file" className="peer sr-only" onChange={choose} {...folderInputProps} />
+                <label htmlFor="folder" className={`inline-block py-1 underline underline-offset-4 ${focusFromInput}`}>
+                  or a folder
+                </label>
+              </span>
+            </div>
+          </div>
+
+          {qrSvg && (
+            <div
+              className={`flex-col items-center gap-3 md:w-[200px] md:border-l md:border-zinc-100 md:pl-8 md:dark:border-zinc-900 ${
+                qrOpen ? "flex" : "flex pointer-coarse:hidden"
+              }`}
+            >
               <div
                 role="img"
                 aria-label="QR code for the share link"
-                className="size-44 rounded-lg bg-white p-3 [&>svg]:size-full"
-                dangerouslySetInnerHTML={{ __html: qr.svg }}
+                className="size-42 rounded-xl border border-zinc-200 bg-white p-3 dark:border-white [&>svg]:size-full"
+                dangerouslySetInnerHTML={{ __html: qrSvg }}
               />
-              <p className={mutedClass}>
+              <p className={`text-center ${mutedClass}`}>
                 <span className="pointer-coarse:hidden">Scan to open on a phone.</span>
                 <span className="hidden pointer-coarse:inline">Let them scan this with their phone&apos;s camera.</span>
               </p>
             </div>
           )}
-
-          {!linkDead && (
-            <PasswordSetting
-              key={link}
-              snapshot={snapshot}
-              onChange={(password) => sessionRef.current?.setPassword(password)}
-            />
-          )}
-
-          <LinkState snapshot={snapshot} />
-          {sending.length > 0 && <KeepOpenBanner />}
-
-          {snapshot.receivers.length > 0 && (
-            <ul className="flex flex-col gap-4">
-              {snapshot.receivers.map((receiver) => (
-                <ReceiverRow key={receiver.id} receiver={receiver} password={snapshot.password} />
-              ))}
-            </ul>
-          )}
-
-          {snapshot.hash && <Fingerprint hash={snapshot.hash} />}
-
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-zinc-200 pt-4 dark:border-zinc-800">
-            <span>
-              <input id="files" type="file" multiple className="peer sr-only" onChange={choose} />
-              <label htmlFor="files" className={`inline-block ${buttonClass} ${focusFromInput}`}>
-                Send different files
-              </label>
-            </span>
-            <span className="pointer-coarse:hidden">
-              <input id="folder" type="file" className="peer sr-only" onChange={choose} {...folderInputProps} />
-              <label htmlFor="folder" className={`inline-block py-1 underline underline-offset-4 ${focusFromInput}`}>
-                or a folder
-              </label>
-            </span>
-          </div>
         </section>
       )}
     </div>

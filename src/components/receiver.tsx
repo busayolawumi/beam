@@ -1,14 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { type FormEvent, use, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type FormEvent, type ReactNode, use, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { isLinkKey, parseLinkKey } from "@/lib/auth";
 import { LARGE_FILE_BYTES, percentOf, ROOM_ID_PATTERN } from "@/lib/files";
 import { type ReceiveSession, type ReceiveSnapshot, startReceiving } from "@/lib/receive";
 import { Fingerprint } from "./fingerprint";
-import { Progress } from "./progress";
-import { FileSummary, OfflineBanner, RouteNote } from "./transfer-bits";
-import { KeepOpenBanner, useTransferGuard } from "./transfer-guard";
+import { FileList, filesMeta, OfflineBanner, ProgressPill, RouteNote } from "./transfer-bits";
+import { useTransferGuard } from "./transfer-guard";
 
 const primaryClass =
   "self-start rounded-lg bg-foreground px-4 py-2.5 font-medium text-background hover:opacity-90";
@@ -17,6 +16,11 @@ const secondaryClass =
   "self-start rounded-lg border border-zinc-300 px-4 py-2 font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900";
 
 const mutedClass = "text-sm text-zinc-600 dark:text-zinc-400";
+
+const pillClass =
+  "flex h-15 w-full items-center justify-center gap-2.5 rounded-[30px] bg-foreground px-6 text-[17px] font-medium text-background hover:opacity-90 sm:h-16 sm:w-[280px] sm:rounded-[32px]";
+
+const SENDING_CHIP = "Someone is sending you files";
 
 const fieldClass =
   "min-w-0 flex-1 rounded-lg border border-zinc-300 bg-transparent px-3 py-2 text-base dark:border-zinc-700";
@@ -69,25 +73,72 @@ export function Receiver({ params }: { params: Promise<{ id: string }> }) {
   }
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col items-center gap-12 sm:gap-14">
       <OfflineBanner />
-      <section className="flex flex-col gap-5 rounded-xl border border-zinc-200 p-4 sm:p-5 dark:border-zinc-800">
-        {!valid ? (
-          <p role="alert">This link isn&apos;t valid. Check that it was copied in full.</p>
-        ) : !complete ? (
-          <p role="alert">
+      {!valid ? (
+        <Hero title="Link not valid">
+          <p role="alert" className={mutedClass}>
+            This link isn&apos;t valid. Check that it was copied in full.
+          </p>
+        </Hero>
+      ) : !complete ? (
+        <Hero title="Link incomplete">
+          <p role="alert" className={mutedClass}>
             This link is incomplete. Check that it was copied in full, including the part after the #.
           </p>
-        ) : (
-          <ReceiveState
-            snapshot={snapshot}
-            onDownload={() => sessionRef.current?.download()}
-            onPassword={(password) => sessionRef.current?.submitPassword(password)}
-            onRetry={retry}
-          />
-        )}
-      </section>
+        </Hero>
+      ) : (
+        <ReceiveState
+          snapshot={snapshot}
+          onDownload={() => sessionRef.current?.download()}
+          onPassword={(password) => sessionRef.current?.submitPassword(password)}
+          onRetry={retry}
+        />
+      )}
     </div>
+  );
+}
+
+function Hero({
+  chip,
+  title,
+  meta,
+  live,
+  children,
+}: {
+  chip?: string;
+  title: string;
+  meta?: string;
+  live?: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <section className="flex w-full flex-col items-center gap-7 text-center">
+      <div role={live ? "status" : undefined} className="flex max-w-full flex-col items-center gap-3">
+        {chip && (
+          <span className="rounded-full bg-sky-100 px-3 py-1 text-sm font-medium text-sky-700 dark:bg-sky-950 dark:text-sky-300">
+            {chip}
+          </span>
+        )}
+        <h1 className="max-w-full text-3xl font-semibold tracking-tight text-balance break-words sm:text-5xl sm:leading-[1.08]">
+          {title}
+        </h1>
+        {meta && <p className="text-zinc-600 sm:text-[17px] dark:text-zinc-400">{meta}</p>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function Notes({ children }: { children: ReactNode }) {
+  return <div className="flex max-w-[560px] flex-col items-center gap-1.5 text-sm text-zinc-600 dark:text-zinc-400">{children}</div>;
+}
+
+function Card({ children }: { children: ReactNode }) {
+  return (
+    <section className="flex w-full max-w-[640px] flex-col gap-5 rounded-2xl border border-zinc-200 bg-white px-5 py-4 sm:px-6 dark:border-zinc-800 dark:bg-zinc-950">
+      {children}
+    </section>
   );
 }
 
@@ -106,118 +157,184 @@ function ReceiveState({
 
   switch (status.state) {
     case "connecting":
-      return <p role="status">Connecting to the sender…</p>;
+      return <Hero title="Connecting to the sender…" live />;
     case "sender-offline":
       return (
-        <p role="status">
-          The sender&apos;s connection dropped. Waiting for them to come back… This link stops working if they
-          don&apos;t return within a minute.
-        </p>
+        <Hero title="Waiting for the sender" live>
+          <p className={mutedClass}>
+            The sender&apos;s connection dropped. This link stops working if they don&apos;t come back within a minute.
+          </p>
+        </Hero>
       );
     case "password":
-      return <PasswordForm error={status.error} checking={status.checking} onSubmit={onPassword} />;
-    case "ready":
+      return (
+        <Hero chip={SENDING_CHIP} title="This share needs a password">
+          <p className={`-mt-4 ${mutedClass}`}>Ask the sender for it. It isn&apos;t part of the link.</p>
+          <PasswordForm error={status.error} checking={status.checking} onSubmit={onPassword} />
+        </Hero>
+      );
+    case "ready": {
+      const { offer } = status;
       return (
         <>
-          <FileSummary title={status.offer.title} files={status.offer.files} totalSize={status.offer.totalSize} />
-          {!status.canStream && status.offer.totalSize > LARGE_FILE_BYTES && (
-            <p className="rounded-lg bg-amber-100 px-3 py-2 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
-              This browser can&apos;t save files straight to disk, so it has to hold everything in memory. Downloads
-              this big may fail. Chrome, Edge or Firefox handle them best.
-            </p>
+          <Hero chip={SENDING_CHIP} title={offer.title} meta={filesMeta(offer.files.length, offer.totalSize)}>
+            {!status.canStream && offer.totalSize > LARGE_FILE_BYTES && (
+              <p className="max-w-[560px] rounded-xl bg-amber-100 px-4 py-3 text-sm text-amber-900 dark:bg-amber-950 dark:text-amber-200">
+                This browser can&apos;t save files straight to disk, so it has to hold everything in memory. Downloads
+                this big may fail. Chrome, Edge or Firefox handle them best.
+              </p>
+            )}
+            <button type="button" onClick={onDownload} className={pillClass}>
+              <svg
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="size-5"
+              >
+                <path d="M12 4v11M7 10.5 12 15.5 17 10.5M5 20h14" />
+              </svg>
+              Download
+            </button>
+            <Notes>
+              <p>The files come straight from the sender&apos;s device. They aren&apos;t stored anywhere.</p>
+              <RouteNote route={route} unstable={unstable} />
+            </Notes>
+          </Hero>
+          {offer.files.length > 1 && (
+            <Card>
+              <FileList files={offer.files} />
+            </Card>
           )}
-          <button type="button" onClick={onDownload} className={primaryClass}>
-            Download
-          </button>
-          <p className={mutedClass}>
-            The files come straight from the sender&apos;s device. They aren&apos;t stored anywhere.
-          </p>
-          <RouteNote route={route} unstable={unstable} />
         </>
       );
-    case "receiving":
+    }
+    case "receiving": {
+      const { offer } = status;
       return (
         <>
-          <FileSummary title={status.offer.title} files={status.offer.files} totalSize={status.offer.totalSize} />
-          <KeepOpenBanner />
-          <Progress label="Receiving" progress={status.progress} />
-          <RouteNote route={route} unstable={unstable} />
+          <Hero chip={SENDING_CHIP} title={offer.title} meta={filesMeta(offer.files.length, offer.totalSize)}>
+            <ProgressPill label="Receiving" progress={status.progress} />
+            <Notes>
+              <p role="status">Keep this tab open until it finishes. Closing it cancels the download.</p>
+              <RouteNote route={route} unstable={unstable} />
+            </Notes>
+          </Hero>
+          {offer.files.length > 1 && (
+            <Card>
+              <FileList files={offer.files} />
+            </Card>
+          )}
         </>
       );
-    case "done":
+    }
+    case "done": {
+      const { offer } = status;
+      const meta = filesMeta(offer.files.length, offer.totalSize);
       if (!status.verified) {
         return (
-          <>
-            <FileSummary title={status.offer.title} files={status.offer.files} totalSize={status.offer.totalSize} />
+          <Hero title={offer.title} meta={meta}>
             <p role="alert" className="text-red-600 dark:text-red-400">
               The download arrived damaged: it doesn&apos;t match the sender&apos;s copy, so it wasn&apos;t saved.
             </p>
             <button type="button" onClick={onRetry} className={secondaryClass}>
               Try again
             </button>
-          </>
+          </Hero>
         );
       }
       return (
         <>
-          <FileSummary title={status.offer.title} files={status.offer.files} totalSize={status.offer.totalSize} />
-          {status.url ? (
-            <>
-              <p role="status">Done and verified. If the download didn&apos;t start, save it here.</p>
-              <a href={status.url} download={status.offer.downloadName} className={primaryClass}>
-                Save {status.offer.downloadName}
-              </a>
-            </>
-          ) : (
-            <p role="status">
-              Saved to your downloads as {status.offer.downloadName} and verified: it matches the sender&apos;s copy.
-            </p>
-          )}
-          <Fingerprint hash={status.hash} />
+          <Hero title={offer.title} meta={meta}>
+            {status.url ? (
+              <>
+                <p role="status">Done and verified. If the download didn&apos;t start, save it here.</p>
+                <a href={status.url} download={offer.downloadName} className={pillClass}>
+                  Save {offer.downloadName}
+                </a>
+              </>
+            ) : (
+              <>
+                <div className="flex h-15 w-full items-center justify-center gap-2.5 rounded-[30px] bg-sky-700 px-6 text-[17px] font-medium text-white sm:h-16 sm:w-[300px] sm:rounded-[32px]">
+                  <svg
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={2.2}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="size-5.5"
+                  >
+                    <path d="M5 12.5 10 17.5 19 7" />
+                  </svg>
+                  Saved and verified
+                </div>
+                <p role="status" className={`max-w-[560px] ${mutedClass}`}>
+                  Saved to your downloads as {offer.downloadName} and verified: it matches the sender&apos;s copy.
+                </p>
+              </>
+            )}
+          </Hero>
+          <Card>
+            <Fingerprint hash={status.hash} />
+            {offer.files.length > 1 && <FileList files={offer.files} />}
+          </Card>
           <SendYourOwn />
         </>
       );
+    }
     case "expired":
       return (
-        <>
-          <p role="status">This link has expired. Links only work while the sender keeps their Beam tab open.</p>
+        <Hero title="Link expired">
+          <p role="status" className={mutedClass}>
+            This link has expired. Links only work while the sender keeps their Beam tab open.
+          </p>
           <SendYourOwn />
-        </>
+        </Hero>
       );
     case "sender-left":
       return (
-        <>
-          <p role="status">The sender closed their tab, so this link no longer works.</p>
+        <Hero title="The sender has left">
+          <p role="status" className={mutedClass}>
+            The sender closed their tab, so this link no longer works.
+          </p>
           <SendYourOwn />
-        </>
+        </Hero>
       );
     case "locked":
       return (
-        <p role="alert">
-          Too many wrong passwords were tried, so this link is locked. Ask the sender for a new link.
-        </p>
+        <Hero title="Link locked">
+          <p role="alert" className={mutedClass}>
+            Too many wrong passwords were tried, so this link is locked. Ask the sender for a new link.
+          </p>
+        </Hero>
       );
     case "error":
       return (
-        <>
+        <Hero title="Something went wrong">
           <p role="alert" className="text-red-600 dark:text-red-400">
             {status.message}
           </p>
           <button type="button" onClick={onRetry} className={secondaryClass}>
             Try again
           </button>
-        </>
+        </Hero>
       );
   }
 }
 
 function SendYourOwn() {
   return (
-    <p className={mutedClass}>
-      <Link href="/" className="underline underline-offset-4">
-        Send your own files with Beam
-      </Link>
-    </p>
+    <Link
+      href="/"
+      className="rounded-full border border-zinc-300 px-5 py-2.5 font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900"
+    >
+      Send your own files with Beam
+    </Link>
   );
 }
 
@@ -239,11 +356,7 @@ function PasswordForm({
   }
 
   return (
-    <form onSubmit={submit} className="flex flex-col gap-3">
-      <div>
-        <p className="font-medium">This share needs a password</p>
-        <p className={mutedClass}>Ask the sender for it. It isn&apos;t part of the link.</p>
-      </div>
+    <form onSubmit={submit} className="flex w-full max-w-sm flex-col gap-3 text-left">
       <label htmlFor="password" className="text-sm font-medium">
         Password
       </label>

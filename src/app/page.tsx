@@ -1,15 +1,15 @@
+import { HowItWorks, Intro } from "@/components/home";
 import { Sender } from "@/components/sender";
+import { SiteFooter } from "@/components/site";
 
 export default function Home() {
   return (
-    <div className="flex flex-col gap-6">
-      <div className="flex flex-col gap-3">
-        <h1 className="text-3xl font-semibold tracking-tight sm:text-4xl">Beam</h1>
-        <p className="text-zinc-600 dark:text-zinc-400">
-          Send files straight from your browser to someone else&apos;s. Nothing is uploaded.
-        </p>
-      </div>
-      <Sender />
-    </div>
+    <>
+      <main className="mx-auto flex w-full max-w-[1080px] min-w-0 flex-1 flex-col px-4 pt-10 pb-20 sm:px-6 sm:pt-16 sm:pb-24">
+        <Sender intro={<Intro />} />
+        <HowItWorks />
+      </main>
+      <SiteFooter />
+    </>
   );
 }

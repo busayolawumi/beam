@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { holdTransfer } from "./leave-guard";
 
 export function useTransferGuard(title: string | null) {
   const active = title !== null;
@@ -12,7 +13,11 @@ export function useTransferGuard(title: string | null) {
       event.returnValue = "";
     };
     window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
+    const release = holdTransfer();
+    return () => {
+      window.removeEventListener("beforeunload", warn);
+      release();
+    };
   }, [active]);
 
   useEffect(() => {

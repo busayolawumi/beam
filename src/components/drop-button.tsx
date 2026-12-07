@@ -24,18 +24,18 @@ function pillClass(stage: DropStage): string {
   switch (stage.kind) {
     case "idle":
       return stage.dragging
-        ? "h-36 w-full rounded-[28px] border-dashed border-sky-500 bg-sky-50 text-sky-900 sm:w-[600px] dark:bg-sky-950 dark:text-sky-100"
-        : `${pillHeight} w-full sm:w-[300px] ${dark} peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-sky-500`;
+        ? "h-36 w-full rounded-[28px] border-dashed border-sky-500 bg-sky-50 text-sky-900 sm:w-[640px] dark:bg-sky-950 dark:text-sky-100"
+        : `${pillHeight} w-full sm:w-[320px] ${dark} peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-sky-500`;
     case "picked":
       return `${pillHeight} w-[230px] sm:w-[240px] ${dark}`;
     case "link":
-      return `${pillHeight} w-full sm:w-[600px] ${plain} has-[input:focus-visible]:outline-2 has-[input:focus-visible]:outline-offset-2 has-[input:focus-visible]:outline-sky-500 ${
+      return `${pillHeight} w-full sm:w-[640px] ${plain} has-[input:focus-visible]:outline-2 has-[input:focus-visible]:outline-offset-2 has-[input:focus-visible]:outline-sky-500 ${
         stage.waiting
           ? "border-sky-300 motion-safe:animate-beam-ring dark:border-sky-700"
           : "border-zinc-300 dark:border-zinc-700"
       }`;
     case "sending":
-      return `${pillHeight} w-full sm:w-[600px] ${plain} border-sky-300 text-sky-900 dark:border-sky-700 dark:text-sky-100`;
+      return `${pillHeight} w-full sm:w-[640px] ${plain} border-sky-300 text-sky-900 dark:border-sky-700 dark:text-sky-100`;
     case "done":
       return `${pillHeight} w-[280px] sm:w-[300px] border-sky-700 bg-sky-700 text-white`;
     case "error":
