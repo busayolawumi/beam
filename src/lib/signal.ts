@@ -4,7 +4,7 @@ import type { ConnectionDetail } from "./peer";
 export type Role = "sender" | "receiver";
 
 type Negotiation =
-  | { type: "description"; description: RTCSessionDescriptionInit; connection: string }
+  | { type: "description"; description: RTCSessionDescriptionInit; connection: string; device?: Device }
   | { type: "candidate"; candidate: RTCIceCandidateInit; connection: string };
 
 export type Outcome = "direct" | "relay" | "failed" | "dropped";

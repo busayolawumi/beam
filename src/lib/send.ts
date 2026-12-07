@@ -8,7 +8,7 @@ import {
   prove,
   transcriptOf,
 } from "./auth";
-import { type Device, detectDevice } from "./device";
+import { type Device, detectDevice, parseDevice } from "./device";
 import { randomId } from "./files";
 import {
   applySignal,
@@ -83,6 +83,7 @@ type Receiver = ReceiverView & {
   restarted: boolean;
   verified: boolean;
   removed: boolean;
+  claimedDevice: Device | null;
   stopWatching: () => void;
 };
 
@@ -164,7 +165,11 @@ export function startSending(
           if (described?.route) update(receiver, { route: described.route });
           event = described?.route ?? receiver.route ?? "direct";
         }
-        const detail = described && { ...described.detail, sender: detectDevice(), receiver: receiver.device };
+        const detail = described && {
+          ...described.detail,
+          sender: detectDevice(),
+          receiver: receiver.device ?? receiver.claimedDevice,
+        };
         signal.send({ type: "stats", to: receiver.id, event, ...(detail && { detail }) });
       });
   };
@@ -298,6 +303,7 @@ export function startSending(
       restarted: false,
       verified: false,
       removed: false,
+      claimedDevice: null,
       stopWatching: () => {},
     };
     receivers.set(id, receiver);
@@ -415,6 +421,7 @@ export function startSending(
           case "candidate": {
             const receiver = receivers.get(message.from);
             if (receiver && message.connection === receiver.connection && receiver.peer.connectionState !== "closed") {
+              if (message.type === "description") receiver.claimedDevice ??= parseDevice(message.device);
               applySignal(receiver.peer, message, sendTo(receiver.id)).catch(() => {});
             }
             break;

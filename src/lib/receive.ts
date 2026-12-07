@@ -117,7 +117,8 @@ export function startReceiving(
     setStatus(next);
   };
 
-  const send = (message: OutgoingSignal) => signal.send(message);
+  const send = (message: OutgoingSignal) =>
+    signal.send(message.type === "description" ? { ...message, device: detectDevice() } : message);
 
   const receive = (channel: RTCDataChannel, current: RTCPeerConnection) => {
     const isCurrent = () => peer === current;
