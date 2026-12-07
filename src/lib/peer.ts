@@ -50,23 +50,12 @@ function listOf(types: Set<CandidateType>): string {
 
 type Send = (message: OutgoingSignal) => void;
 
-export function routeOverride(): Route | null {
-  const params = new URLSearchParams(location.search);
-  if (params.has("relay")) return "relay";
-  if (params.has("direct")) return "direct";
-  return null;
-}
-
 export function createPeerConnection(
   iceServers: RTCIceServer[],
   connection: string,
   send: Send,
 ): RTCPeerConnection {
-  const override = routeOverride();
-  const peer = new RTCPeerConnection({
-    iceServers: [...PUBLIC_STUN, ...(override === "direct" ? [] : iceServers)],
-    iceTransportPolicy: override === "relay" ? "relay" : "all",
-  });
+  const peer = new RTCPeerConnection({ iceServers: [...PUBLIC_STUN, ...iceServers] });
   peer.addEventListener("icecandidate", ({ candidate }) => {
     if (!candidate) return;
     const type = typeOf(candidate.candidate);
