@@ -1,3 +1,6 @@
+import type { Device } from "./device";
+import type { ConnectionDetail } from "./peer";
+
 export type Role = "sender" | "receiver";
 
 type Negotiation =
@@ -6,10 +9,12 @@ type Negotiation =
 
 export type Outcome = "direct" | "relay" | "failed" | "dropped";
 
+export type StatsDetail = ConnectionDetail & { sender: Device | null; receiver: Device | null };
+
 export type OutgoingSignal =
   | (Negotiation & { to?: string })
   | { type: "kick"; to: string }
-  | { type: "stats"; to: string; event: Outcome };
+  | { type: "stats"; to: string; event: Outcome; detail?: StatsDetail };
 
 export type IncomingSignal =
   | { type: "welcome"; iceServers: RTCIceServer[]; receivers?: string[]; id?: string; senderOnline?: boolean }

@@ -11,10 +11,22 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 type StatsEvent = (typeof EVENTS)[number];
 type Counts = Record<StatsEvent, number>;
 type Day = Counts & { day: string };
+type RouteRow = {
+  day: string;
+  event: string;
+  pair: string;
+  protocol: string;
+  local: string;
+  remote: string;
+  sender: string;
+  receiver: string;
+  count: number;
+};
 type StatsReply = {
   since: string;
   today: string;
   rows: { day: string; event: string; count: number }[];
+  routes?: RouteRow[];
   turn: { usedGb: number; capGb: number; freeGb: number; days: number } | null;
 };
 
@@ -234,7 +246,7 @@ export function Stats() {
           {error}
         </p>
       )}
-      {reply && <Report days={toDays(reply).slice(-range)} turn={reply.turn} />}
+      {reply && <Report days={toDays(reply).slice(-range)} turn={reply.turn} routes={reply.routes ?? []} />}
       {!reply && !error && <p className={muted}>Loading…</p>}
     </div>
   );
@@ -284,7 +296,7 @@ function LoginForm({ error, onSubmit }: { error: string | null; onSubmit: (passw
   );
 }
 
-function Report({ days, turn }: { days: Day[]; turn: StatsReply["turn"] }) {
+function Report({ days, turn, routes }: { days: Day[]; turn: StatsReply["turn"]; routes: RouteRow[] }) {
   const total = days.reduce<Counts>((sum, day) => {
     for (const event of EVENTS) sum[event] += day[event];
     return sum;
@@ -311,6 +323,7 @@ function Report({ days, turn }: { days: Day[]; turn: StatsReply["turn"] }) {
         <Tile label="Dropped mid-transfer" value={total.dropped} />
       </div>
       <TransfersChart days={days} />
+      <Routes routes={routes.filter((row) => days.length > 0 && row.day >= days[0].day)} />
       <RelayUsage turn={turn} />
       <DayTable days={days} />
     </>
@@ -431,6 +444,106 @@ function TransfersChart({ days }: { days: Day[] }) {
           <span className="absolute right-0">{dateOf(days[days.length - 1].day, shortDate)}</span>
         </div>
       </div>
+    </section>
+  );
+}
+
+const ADDRESS_NAMES: Record<string, string> = {
+  host: "local",
+  srflx: "public",
+  prflx: "discovered",
+  relay: "relay",
+};
+
+const OUTCOME_NAMES: Record<string, string> = {
+  direct: "Finished directly",
+  relay: "Finished through the relay",
+  failed: "Couldn't connect",
+  dropped: "Dropped mid-transfer",
+};
+
+function addressList(list: string): string {
+  if (list === "none") return "nothing";
+  return list
+    .split("+")
+    .map((type) => ADDRESS_NAMES[type] ?? type)
+    .join(", ");
+}
+
+function routeName(pair: string): string {
+  if (pair === "none") return "No route found";
+  if (pair.includes("relay")) return "Through the relay";
+  if (pair === "host-host") return "Straight across the local network";
+  return "Direct, through the routers";
+}
+
+function routeNote({ event, pair, local, remote }: RouteRow): string {
+  const sent = local.split("+");
+  const received = remote.split("+");
+  if (event === "direct" && pair === "host-host") return "Both devices were on the same network and found each other.";
+  if (event === "direct") return "The devices reached each other directly through their routers.";
+  if (event === "failed" && !sent.includes("relay") && !received.includes("relay")) {
+    return "No relay was available, so there was nothing to fall back on.";
+  }
+  if (!received.includes("host") && sent.includes("host")) {
+    return "The receiver didn't share a local address, so a direct link wasn't possible even on the same network. Some browsers hold it back, Safari on iPhone among them.";
+  }
+  if (!sent.includes("host") && received.includes("host")) {
+    return "The sender didn't share a local address, so a direct link wasn't possible even on the same network.";
+  }
+  if (!sent.includes("host") && !received.includes("host")) {
+    return "Neither device shared a local address, so only a route through the routers or the relay was possible.";
+  }
+  return "Both devices shared local addresses but couldn't reach each other: different networks, or a firewall, VPN or the computer's Local Network setting got in the way.";
+}
+
+function Routes({ routes }: { routes: RouteRow[] }) {
+  const grouped = new Map<string, RouteRow>();
+  for (const row of routes) {
+    const key = [row.event, row.pair, row.protocol, row.local, row.remote, row.sender, row.receiver].join("|");
+    const existing = grouped.get(key);
+    if (existing) existing.count += row.count;
+    else grouped.set(key, { ...row });
+  }
+  const rows = [...grouped.values()].sort((a, b) => b.count - a.count);
+
+  return (
+    <section className={`${card} flex flex-col gap-3`}>
+      <h2 className="font-semibold">How connections were made</h2>
+      {rows.length === 0 ? (
+        <p className={`text-sm ${muted}`}>Nothing recorded in this range yet.</p>
+      ) : (
+        <ul className="flex flex-col">
+          {rows.map((row) => (
+            <li
+              key={[row.event, row.pair, row.protocol, row.local, row.remote, row.sender, row.receiver].join("|")}
+              className="flex flex-col gap-1 border-t border-zinc-200 py-3 first:border-t-0 first:pt-0 last:pb-0 dark:border-zinc-800"
+            >
+              <p className="flex flex-wrap items-baseline gap-x-2">
+                <span className="font-semibold tabular-nums">{number.format(row.count)}×</span>
+                <span className="font-medium">{OUTCOME_NAMES[row.event] ?? row.event}</span>
+                <span className={`text-sm ${muted}`}>
+                  {row.sender} → {row.receiver}
+                </span>
+              </p>
+              <p className="text-sm">
+                {routeName(row.pair)}
+                {row.pair !== "none" && (
+                  <span className={muted}>
+                    {" "}
+                    ({row.pair.replace("-", " ↔ ")}
+                    {row.protocol !== "none" && `, ${row.protocol.toUpperCase()}`})
+                  </span>
+                )}
+              </p>
+              <p className={`text-[13px] ${muted}`}>
+                Sender offered {addressList(row.local)}. Receiver offered {addressList(row.remote)}.
+              </p>
+              <p className={`text-[13px] ${muted}`}>{routeNote(row)}</p>
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }

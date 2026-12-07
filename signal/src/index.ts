@@ -34,6 +34,17 @@ const STATS_MAX_DAYS = 366;
 const STATS_MIN_PASSWORD_LENGTH = 12;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const OUTCOMES = new Set(["direct", "relay", "failed", "dropped"]);
+const CANDIDATE_TYPES = ["host", "srflx", "prflx", "relay"];
+const PAIRS = new Set(["none", ...CANDIDATE_TYPES.flatMap((local) => CANDIDATE_TYPES.map((remote) => `${local}-${remote}`))]);
+const OFFERED = new Set(
+  Array.from({ length: 2 ** CANDIDATE_TYPES.length }, (_, mask) => {
+    const list = CANDIDATE_TYPES.filter((_, bit) => mask & (1 << bit));
+    return list.length > 0 ? list.join("+") : "none";
+  }),
+);
+const TRANSPORTS = new Set(["udp", "tcp", "tls", "none"]);
+const BROWSERS = new Set(["Chrome", "Safari", "Firefox", "Edge", "Opera", "Samsung Internet"]);
+const SYSTEMS = new Set(["iPhone", "iPad", "Android", "Windows", "Mac", "ChromeOS", "Linux"]);
 
 const CLOSE = {
   replaced: [4000, "Replaced by a newer connection"],
@@ -51,6 +62,14 @@ type Role = "sender" | "receiver";
 type SocketInfo = { role: Role; id: string; messages: number; counted?: boolean };
 type StatsEvent = "link" | "join" | "direct" | "relay" | "failed" | "dropped";
 type TurnKey = { id: string; secret: string };
+type RouteDetail = {
+  pair: string;
+  protocol: string;
+  local: string;
+  remote: string;
+  sender: string;
+  receiver: string;
+};
 type IceServer = { urls: string | string[]; username?: string; credential?: string };
 type CloseReason = (typeof CLOSE)[keyof typeof CLOSE];
 
@@ -146,12 +165,47 @@ function ensureTables(db: D1Database): Promise<unknown> {
       db.prepare(
         "CREATE TABLE IF NOT EXISTS turn_credentials (username TEXT PRIMARY KEY, expires INTEGER NOT NULL) WITHOUT ROWID",
       ),
+      db.prepare(
+        "CREATE TABLE IF NOT EXISTS routes (day TEXT NOT NULL, event TEXT NOT NULL, pair TEXT NOT NULL, protocol TEXT NOT NULL, local TEXT NOT NULL, remote TEXT NOT NULL, sender TEXT NOT NULL, receiver TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, event, pair, protocol, local, remote, sender, receiver)) WITHOUT ROWID",
+      ),
     ])
     .catch((error: unknown) => {
       tables = null;
       throw error;
     });
   return tables;
+}
+
+function deviceLabel(value: unknown): string {
+  if (typeof value !== "object" || value === null) return "unknown";
+  const { browser, os } = value as Record<string, unknown>;
+  const name = typeof browser === "string" && BROWSERS.has(browser) ? browser : null;
+  const system = typeof os === "string" && SYSTEMS.has(os) ? os : null;
+  if (name && system) return `${name} on ${system}`;
+  return name ?? system ?? "unknown";
+}
+
+function routeDetail(value: unknown): RouteDetail | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { pair, protocol, local, remote, sender, receiver } = value as Record<string, unknown>;
+  if (typeof pair !== "string" || !PAIRS.has(pair)) return null;
+  if (typeof protocol !== "string" || !TRANSPORTS.has(protocol)) return null;
+  if (typeof local !== "string" || !OFFERED.has(local)) return null;
+  if (typeof remote !== "string" || !OFFERED.has(remote)) return null;
+  return { pair, protocol, local, remote, sender: deviceLabel(sender), receiver: deviceLabel(receiver) };
+}
+
+function recordRoute(db: D1Database, event: StatsEvent, detail: RouteDetail): Promise<unknown> {
+  return ensureTables(db)
+    .then(() =>
+      db
+        .prepare(
+          "INSERT INTO routes (day, event, pair, protocol, local, remote, sender, receiver, count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1) ON CONFLICT (day, event, pair, protocol, local, remote, sender, receiver) DO UPDATE SET count = count + 1",
+        )
+        .bind(utcDay(Date.now()), event, detail.pair, detail.protocol, detail.local, detail.remote, detail.sender, detail.receiver)
+        .run(),
+    )
+    .catch(() => null);
 }
 
 function record(db: D1Database, event: StatsEvent): Promise<unknown> {
@@ -211,7 +265,7 @@ async function serveStats(request: Request, env: Env): Promise<Response> {
     : STATS_DEFAULT_DAYS;
   const now = Date.now();
   const since = utcDay(now - (days - 1) * DAY_MS);
-  const [rows, usedGb] = await Promise.all([
+  const [rows, routes, usedGb] = await Promise.all([
     ensureTables(env.STATS)
       .then(() =>
         env.STATS.prepare("SELECT day, event, count FROM daily WHERE day >= ?1 ORDER BY day")
@@ -220,11 +274,21 @@ async function serveStats(request: Request, env: Env): Promise<Response> {
       )
       .then(({ results }) => results)
       .catch(() => null),
+    ensureTables(env.STATS)
+      .then(() =>
+        env.STATS.prepare(
+          "SELECT day, event, pair, protocol, local, remote, sender, receiver, count FROM routes WHERE day >= ?1 ORDER BY day LIMIT 2000",
+        )
+          .bind(since)
+          .all<RouteDetail & { day: string; event: string; count: number }>(),
+      )
+      .then(({ results }) => results)
+      .catch(() => []),
     turnKey(env) ? checkTurnUsage(env) : null,
   ]);
   if (!rows) return new Response("Stats unavailable", { status: 503, headers });
   const turn = usedGb === null ? null : { usedGb, capGb: TURN_CAP_GB, freeGb: TURN_FREE_GB, days: TURN_USAGE_DAYS };
-  return Response.json({ since, today: utcDay(now), rows, turn }, { headers });
+  return Response.json({ since, today: utcDay(now), rows, routes, turn }, { headers });
 }
 
 async function passesCheck(token: string | null, secret: string | undefined): Promise<boolean> {
@@ -356,7 +420,7 @@ export class Room extends DurableObject<Env> {
       return;
     }
     if (info.role === "sender" && parsed.type === "stats") {
-      this.countOutcome(parsed.to, parsed.event);
+      this.countOutcome(parsed.to, parsed.event, parsed.detail);
       return;
     }
     if (!RELAYED_TYPES.has(parsed.type)) return;
@@ -457,13 +521,15 @@ export class Room extends DurableObject<Env> {
     this.ctx.waitUntil(record(this.env.STATS, event));
   }
 
-  private countOutcome(to: unknown, event: unknown) {
+  private countOutcome(to: unknown, event: unknown, detail: unknown) {
     if (typeof event !== "string" || !OUTCOMES.has(event)) return;
     const target = this.receiver(to);
     const info = target && this.info(target);
     if (!target || !info || info.counted) return;
     target.serializeAttachment({ ...info, counted: true } satisfies SocketInfo);
     this.count(event as StatsEvent);
+    const route = routeDetail(detail);
+    if (route) this.ctx.waitUntil(recordRoute(this.env.STATS, event as StatsEvent, route));
   }
 
   private broadcast(role: Role, message: object) {

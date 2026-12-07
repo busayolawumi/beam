@@ -8,9 +8,17 @@ import {
   prove,
   transcriptOf,
 } from "./auth";
-import type { Device } from "./device";
+import { type Device, detectDevice } from "./device";
 import { randomId } from "./files";
-import { applySignal, connectionRoute, createPeerConnection, type Route, sendOffer, watchConnection } from "./peer";
+import {
+  applySignal,
+  connectionRoute,
+  createPeerConnection,
+  describeConnection,
+  type Route,
+  sendOffer,
+  watchConnection,
+} from "./peer";
 import type { PickedFile } from "./pick";
 import { createProgressReporter, type TransferProgress } from "./progress";
 import {
@@ -147,7 +155,19 @@ export function startSending(
     emit();
   };
 
-  const reportOutcome = (receiver: Receiver, event: Outcome) => signal.send({ type: "stats", to: receiver.id, event });
+  const reportOutcome = (receiver: Receiver, outcome: Outcome | "delivered") => {
+    describeConnection(receiver.peer)
+      .catch(() => null)
+      .then((described) => {
+        let event: Outcome = outcome === "delivered" ? "direct" : outcome;
+        if (outcome === "delivered") {
+          if (described?.route) update(receiver, { route: described.route });
+          event = described?.route ?? receiver.route ?? "direct";
+        }
+        const detail = described && { ...described.detail, sender: detectDevice(), receiver: receiver.device };
+        signal.send({ type: "stats", to: receiver.id, event, ...(detail && { detail }) });
+      });
+  };
 
   const fail = (receiver: Receiver, message: string) => {
     disconnect(receiver);
@@ -355,12 +375,7 @@ export function startSending(
       } else if (message?.type === "received" && sentHash) {
         if (message.verified) hash = sentHash;
         update(receiver, { unstable: false, status: { state: "delivered", verified: message.verified } });
-        connectionRoute(peer)
-          .catch(() => null)
-          .then((route) => {
-            if (route) update(receiver, { route });
-            reportOutcome(receiver, route ?? receiver.route ?? "direct");
-          });
+        reportOutcome(receiver, "delivered");
       }
     });
 

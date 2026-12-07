@@ -10,6 +10,44 @@ const RECOVERY_TIMEOUT_MS = 20_000;
 
 export type Route = "direct" | "relay";
 
+export const CANDIDATE_TYPES = ["host", "srflx", "prflx", "relay"] as const;
+export const TRANSPORTS = ["udp", "tcp", "tls", "none"] as const;
+
+type CandidateType = (typeof CANDIDATE_TYPES)[number];
+
+export type ConnectionDetail = {
+  pair: string;
+  protocol: (typeof TRANSPORTS)[number];
+  local: string;
+  remote: string;
+};
+
+type Offered = { local: Set<CandidateType>; remote: Set<CandidateType> };
+
+const offered = new WeakMap<RTCPeerConnection, Offered>();
+
+function offeredBy(peer: RTCPeerConnection): Offered {
+  let entry = offered.get(peer);
+  if (!entry) {
+    entry = { local: new Set(), remote: new Set() };
+    offered.set(peer, entry);
+  }
+  return entry;
+}
+
+function candidateType(value: unknown): CandidateType | null {
+  return CANDIDATE_TYPES.find((type) => type === value) ?? null;
+}
+
+function typeOf(candidate: string | undefined): CandidateType | null {
+  return candidateType(candidate?.match(/ typ (\w+)/)?.[1]);
+}
+
+function listOf(types: Set<CandidateType>): string {
+  const list = CANDIDATE_TYPES.filter((type) => types.has(type));
+  return list.length > 0 ? list.join("+") : "none";
+}
+
 type Send = (message: OutgoingSignal) => void;
 
 export function createPeerConnection(
@@ -23,7 +61,10 @@ export function createPeerConnection(
     iceTransportPolicy: forceRelay ? "relay" : "all",
   });
   peer.addEventListener("icecandidate", ({ candidate }) => {
-    if (candidate) send({ type: "candidate", candidate: candidate.toJSON(), connection });
+    if (!candidate) return;
+    const type = typeOf(candidate.candidate);
+    if (type) offeredBy(peer).local.add(type);
+    send({ type: "candidate", candidate: candidate.toJSON(), connection });
   });
   return peer;
 }
@@ -44,11 +85,42 @@ export async function applySignal(
     await peer.setRemoteDescription(message.description);
     if (message.description.type === "offer") await sendOffer(peer, message.connection, send);
   } else {
+    const type = typeOf(message.candidate.candidate);
+    if (type) offeredBy(peer).remote.add(type);
     await peer.addIceCandidate(message.candidate);
   }
 }
 
+type CandidateStats = { candidateType?: string; protocol?: string; relayProtocol?: string };
+type Selected = { local?: CandidateStats; remote?: CandidateStats };
+
+function routeOf({ local, remote }: Selected): Route {
+  return local?.candidateType === "relay" || remote?.candidateType === "relay" ? "relay" : "direct";
+}
+
 export async function connectionRoute(peer: RTCPeerConnection): Promise<Route | null> {
+  const selected = await selectedCandidates(peer);
+  return selected && routeOf(selected);
+}
+
+export async function describeConnection(
+  peer: RTCPeerConnection,
+): Promise<{ route: Route | null; detail: ConnectionDetail }> {
+  const { local, remote } = offeredBy(peer);
+  const detail: ConnectionDetail = { pair: "none", protocol: "none", local: listOf(local), remote: listOf(remote) };
+  if (peer.connectionState === "closed") return { route: null, detail };
+  const selected = await selectedCandidates(peer).catch(() => null);
+  if (!selected) return { route: null, detail };
+
+  const localType = candidateType(selected.local?.candidateType);
+  const remoteType = candidateType(selected.remote?.candidateType);
+  if (localType && remoteType) detail.pair = `${localType}-${remoteType}`;
+  const protocol = localType === "relay" ? selected.local?.relayProtocol : selected.local?.protocol;
+  detail.protocol = TRANSPORTS.find((name) => name === protocol) ?? "none";
+  return { route: routeOf(selected), detail };
+}
+
+async function selectedCandidates(peer: RTCPeerConnection): Promise<Selected | null> {
   const stats = await peer.getStats();
   let pair: RTCIceCandidatePairStats | undefined;
 
@@ -65,10 +137,7 @@ export async function connectionRoute(peer: RTCPeerConnection): Promise<Route | 
     });
   }
   if (!pair) return null;
-
-  const local = stats.get(pair.localCandidateId);
-  const remote = stats.get(pair.remoteCandidateId);
-  return local?.candidateType === "relay" || remote?.candidateType === "relay" ? "relay" : "direct";
+  return { local: stats.get(pair.localCandidateId), remote: stats.get(pair.remoteCandidateId) };
 }
 
 export function watchConnection(
